@@ -360,7 +360,10 @@ class MainWindow(QMainWindow):
         self.channel.registerObject("backend", self.backend)
         self.view.page().setWebChannel(self.channel)
 
-        html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "index.html")
+        # Works both when run with Python and when frozen by PyInstaller
+        # (bundled files live under sys._MEIPASS in the packaged app).
+        base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        html_path = os.path.join(base_dir, "web", "index.html")
         self.view.load(QUrl.fromLocalFile(html_path))
 
 
