@@ -22,6 +22,42 @@
   const metaFormat = document.getElementById('metaFormat');
   const qualityPill = document.getElementById('qualityPill');
   const thumbFormatBtns = document.querySelectorAll('.thumb-format-btn');
+  const downloadOverlay = document.getElementById('downloadOverlay');
+  const dlCard = document.getElementById('dlCard');
+  const dlSpinner = document.getElementById('dlSpinner');
+  const dlLabel = document.getElementById('dlLabel');
+  const dlPercent = document.getElementById('dlPercent');
+  const dlFill = document.getElementById('dlFill');
+  const dlTrack = document.getElementById('dlTrack');
+
+  // Comment Picker DOM
+  const tabThumbnailBtn = document.getElementById('tabThumbnailBtn');
+  const tabPickerBtn = document.getElementById('tabPickerBtn');
+  const thumbnailView = document.getElementById('thumbnailView');
+  const pickerView = document.getElementById('pickerView');
+  const pickerUrlInput = document.getElementById('pickerUrlInput');
+  const pickerPasteBtn = document.getElementById('pickerPasteBtn');
+  const pickerFetchBtn = document.getElementById('pickerFetchBtn');
+  const optUnique = document.getElementById('optUnique');
+  const optReplies = document.getElementById('optReplies');
+  const pickerProgressWrap = document.getElementById('pickerProgressWrap');
+  const pickerTrack = document.getElementById('pickerTrack');
+  const pickerFill = document.getElementById('pickerFill');
+  const pickerProgressText = document.getElementById('pickerProgressText');
+  const pickerStats = document.getElementById('pickerStats');
+  const statComments = document.getElementById('statComments');
+  const statUsers = document.getElementById('statUsers');
+  const statUsersLabel = document.getElementById('statUsersLabel');
+  const participantsList = document.getElementById('participantsList');
+  const winnerZone = document.getElementById('winnerZone');
+  const winnerCard = document.getElementById('winnerCard');
+  const winnerName = document.getElementById('winnerName');
+  const winnerComment = document.getElementById('winnerComment');
+  const winnerConfetti = document.getElementById('winnerConfetti');
+  const pickWinnerBtn = document.getElementById('pickWinnerBtn');
+  const pickWinnerLabel = document.getElementById('pickWinnerLabel');
+  const pickerStatus = document.getElementById('pickerStatus');
+  const pickerModeBtns = document.querySelectorAll('.picker-mode-btn');
 
   const CANDIDATES = ['maxresdefault', 'sddefault', 'hqdefault', 'mqdefault', 'default'];
 
@@ -31,6 +67,13 @@
   let thumbBlob = null;        // original downloaded thumbnail bytes
   let thumbObjectUrl = '';     // preview URL (revoked on replace/clear)
   let thumbMeta = null;        // {videoId, quality, width, height, size, sourceUrl}
+  let dlTimer = null;          // download-progress animation timer
+  let dlPct = 0;               // current download progress (0-100)
+  let dlStartTime = 0;         // when the current download animation started
+  let pickerMode = 'video';    // 'video' | 'community'
+  let pickerBusy = false;
+  let pickerParticipants = []; // [{key, name, count, sampleText, sampleTime}]
+  let pickerCommentCount = 0;  // total comments fetched in the last run
 
   const isNative = !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
 
@@ -47,6 +90,7 @@
     pasteBtn.disabled = isBusy;
     clearBtn.disabled = isBusy;
     downloadBtn.disabled = isBusy || !thumbBlob;
+    thumbFormatBtns.forEach((btn) => { btn.disabled = isBusy; });
     const fetchLabel = fetchBtn.querySelector('span');
     if (fetchLabel) fetchLabel.textContent = isBusy ? 'Fetching...' : 'Get thumbnail';
   }
@@ -352,6 +396,74 @@
     return 'download';
   }
 
+  // ---------- Download progress animation (in the preview window) ----------
+  function renderDownloadProgress() {
+    const p = Math.round(dlPct);
+    dlFill.style.width = p + '%';
+    dlPercent.textContent = p + '%';
+    dlTrack.setAttribute('aria-valuenow', String(p));
+    if (!dlCard.classList.contains('is-done') && !dlCard.classList.contains('is-error')) {
+      dlLabel.textContent = dlPct < 30
+        ? 'Preparing your file…'
+        : dlPct < 72
+          ? 'Converting…'
+          : 'Saving to your phone…';
+    }
+  }
+
+  function stopDownloadAnimation() {
+    if (dlTimer) {
+      clearInterval(dlTimer);
+      dlTimer = null;
+    }
+  }
+
+  function hideDownloadOverlay() {
+    if (downloadOverlay) downloadOverlay.hidden = true;
+    previewStage.classList.remove('is-downloading');
+    dlCard.classList.remove('is-done', 'is-error');
+    dlSpinner.classList.remove('done');
+    dlSpinner.textContent = '';
+  }
+
+  function startDownloadAnimation() {
+    stopDownloadAnimation();
+    dlPct = 0;
+    dlStartTime = Date.now();
+    dlCard.classList.remove('is-done', 'is-error');
+    dlSpinner.classList.remove('done');
+    dlSpinner.textContent = '';
+    downloadOverlay.hidden = false;
+    previewStage.classList.add('is-downloading');
+    renderDownloadProgress();
+    // Ease toward 92% while conversion/save runs; finish jumps to 100%.
+    dlTimer = setInterval(() => {
+      if (dlPct >= 92) return;
+      dlPct += (92 - dlPct) * 0.07 + 0.7;
+      if (dlPct > 92) dlPct = 92;
+      renderDownloadProgress();
+    }, 60);
+  }
+
+  function finishDownloadAnimation() {
+    stopDownloadAnimation();
+    dlCard.classList.add('is-done');
+    dlSpinner.classList.add('done');
+    dlSpinner.textContent = '✓';
+    dlLabel.textContent = 'Download complete';
+    dlPct = 100;
+    renderDownloadProgress();
+    setTimeout(hideDownloadOverlay, 950);
+  }
+
+  function failDownloadAnimation() {
+    stopDownloadAnimation();
+    dlCard.classList.add('is-error');
+    dlLabel.textContent = 'Download failed';
+    renderDownloadProgress();
+    setTimeout(hideDownloadOverlay, 1000);
+  }
+
   async function handleDownload() {
     if (!thumbBlob || !thumbMeta || busy) return;
     const format = selectedThumbFormat;
@@ -359,10 +471,15 @@
     const filename = thumbMeta.videoId + '_' + thumbMeta.quality + '.' + ext;
 
     setBusy(true);
+    startDownloadAnimation();
     setStatus('Preparing ' + format + ' download...', 'busy');
     try {
       const outBlob = format === 'GIF' ? await blobToGif(thumbBlob) : await convertThumbBlob(format);
       const where = await saveBlob(outBlob, filename);
+      // Keep the animation visible briefly even for instant conversions.
+      const waitMs = Math.max(0, 1100 - (Date.now() - dlStartTime));
+      if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      finishDownloadAnimation();
       setBusy(false);
       if (!where || where === 'download') downloadBtn.disabled = false;
       setStatus(
@@ -371,6 +488,7 @@
         'ok'
       );
     } catch (err) {
+      failDownloadAnimation();
       setBusy(false);
       downloadBtn.disabled = !thumbBlob;
       setStatus('Download failed: ' + (err.message || err), 'error');
@@ -421,6 +539,24 @@
     btn.addEventListener('click', () => setThumbFormat(btn.dataset.format));
   });
 
+  // Comment Picker wiring
+  if (tabThumbnailBtn) tabThumbnailBtn.addEventListener('click', () => setAppView('thumbnail'));
+  if (tabPickerBtn) tabPickerBtn.addEventListener('click', () => setAppView('picker'));
+  pickerModeBtns.forEach((btn) => {
+    btn.addEventListener('click', () => setPickerMode(btn.dataset.mode));
+  });
+  if (pickerFetchBtn) pickerFetchBtn.addEventListener('click', handlePickerFetch);
+  if (pickerPasteBtn) pickerPasteBtn.addEventListener('click', handlePickerPaste);
+  if (pickWinnerBtn) pickWinnerBtn.addEventListener('click', pickWinner);
+  if (pickerUrlInput) {
+    pickerUrlInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handlePickerFetch();
+      }
+    });
+  }
+
   urlInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -438,8 +574,658 @@
     }
   });
 
+  // ---------- Comment Picker ----------
+  const PICKER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+  const AVATAR_COLORS = ['#4285F4', '#EA4335', '#FBBC05', '#34A853', '#FF7444', '#576A8F', '#9C6DD7', '#2CA6A4'];
+
+  function extractPostId(url) {
+    if (!url) return null;
+    const m = String(url).match(/\/post\/([A-Za-z0-9_-]+)/);
+    return m ? m[1] : null;
+  }
+
+  function setPickerStatus(message, state) {
+    if (!pickerStatus) return;
+    pickerStatus.textContent = message;
+    pickerStatus.className = 'picker-status ' + (state || '');
+  }
+
+  function setPickerProgress(pct, text) {
+    const p = Math.max(0, Math.min(100, Math.round(pct)));
+    if (pickerProgressWrap) pickerProgressWrap.hidden = false;
+    if (pickerFill) pickerFill.style.width = p + '%';
+    if (pickerTrack) pickerTrack.setAttribute('aria-valuenow', String(p));
+    if (text && pickerProgressText) pickerProgressText.textContent = text;
+  }
+
+  function setPickerBusy(isBusy) {
+    pickerBusy = isBusy;
+    if (pickerUrlInput) pickerUrlInput.disabled = isBusy;
+    if (pickerPasteBtn) pickerPasteBtn.disabled = isBusy;
+    if (pickerFetchBtn) pickerFetchBtn.disabled = isBusy;
+    if (optUnique) optUnique.disabled = isBusy;
+    if (optReplies) optReplies.disabled = isBusy;
+    pickerModeBtns.forEach((btn) => { btn.disabled = isBusy; });
+    if (pickWinnerBtn) pickWinnerBtn.disabled = isBusy || !pickerParticipants.length;
+  }
+
+  function setPickerMode(mode) {
+    pickerMode = mode;
+    pickerModeBtns.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mode === mode);
+    });
+    if (pickerUrlInput) {
+      pickerUrlInput.placeholder = mode === 'community'
+        ? 'Paste a community post link…'
+        : 'Paste a YouTube video link…';
+    }
+  }
+
+  function setAppView(view) {
+    const isPicker = view === 'picker';
+    if (thumbnailView) thumbnailView.hidden = isPicker;
+    if (pickerView) pickerView.hidden = !isPicker;
+    if (tabThumbnailBtn) {
+      tabThumbnailBtn.classList.toggle('active', !isPicker);
+      tabThumbnailBtn.setAttribute('aria-selected', String(!isPicker));
+    }
+    if (tabPickerBtn) {
+      tabPickerBtn.classList.toggle('active', isPicker);
+      tabPickerBtn.setAttribute('aria-selected', String(isPicker));
+    }
+  }
+
+  function buildParticipants(comments, uniqueOnly) {
+    const map = new Map();
+    const list = [];
+    (comments || []).forEach((c, idx) => {
+      const baseKey = c.channel || c.author || ('user' + idx);
+      const key = uniqueOnly ? baseKey : baseKey + '::' + idx;
+      let entry = map.get(key);
+      if (!entry) {
+        entry = { key: key, name: c.author || 'Unknown', count: 0, sampleText: c.text || '', sampleTime: c.time || '' };
+        map.set(key, entry);
+        list.push(entry);
+      }
+      entry.count += 1;
+      if (!entry.sampleText && c.text) entry.sampleText = c.text;
+    });
+    return list;
+  }
+
+  function renderParticipants() {
+    if (statComments) statComments.textContent = pickerCommentCount;
+    if (statUsers) statUsers.textContent = pickerParticipants.length;
+    if (statUsersLabel) statUsersLabel.textContent = optUnique && optUnique.checked ? 'unique participants' : 'entries';
+    if (pickerStats) pickerStats.hidden = false;
+    if (!participantsList) return;
+    participantsList.innerHTML = '';
+    const shown = pickerParticipants.slice(0, 150);
+    shown.forEach((p) => {
+      const row = document.createElement('div');
+      row.className = 'participant-row';
+      const avatar = document.createElement('span');
+      avatar.className = 'participant-avatar';
+      let hash = 0;
+      for (let i = 0; i < p.name.length; i++) hash += p.name.charCodeAt(i);
+      avatar.style.background = AVATAR_COLORS[hash % AVATAR_COLORS.length];
+      avatar.textContent = (p.name || '?').trim().charAt(0).toUpperCase() || '?';
+      const name = document.createElement('span');
+      name.className = 'participant-name';
+      name.textContent = p.name;
+      row.appendChild(avatar);
+      row.appendChild(name);
+      if (p.count > 1) {
+        const count = document.createElement('span');
+        count.className = 'participant-count';
+        count.textContent = '×' + p.count;
+        row.appendChild(count);
+      }
+      participantsList.appendChild(row);
+    });
+    if (pickerParticipants.length > shown.length) {
+      const more = document.createElement('div');
+      more.className = 'participants-more';
+      more.textContent = '+' + (pickerParticipants.length - shown.length) + ' more';
+      participantsList.appendChild(more);
+    }
+    participantsList.hidden = false;
+  }
+
+
+
+  function collectComments(data, includeReplies) {
+    const out = [];
+    const seen = new Set();
+    (function walk(node, inReplies) {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach((x) => walk(x, inReplies)); return; }
+      const cr = node.commentRenderer;
+      if (cr && cr.authorText && !seen.has(cr)) {
+        seen.add(cr);
+        const name = cr.authorText.simpleText || '';
+        const text = cr.contentText
+          ? (cr.contentText.simpleText || (cr.contentText.runs || []).map((r) => r.text || '').join(''))
+          : '';
+        if (name && (!inReplies || includeReplies)) {
+          out.push({
+            author: name,
+            channel: (cr.authorEndpoint && cr.authorEndpoint.browseEndpoint && cr.authorEndpoint.browseEndpoint.browseId) || '',
+            text: (text || '').trim(),
+            time: (cr.publishedTimeText && cr.publishedTimeText.simpleText) || ''
+          });
+        }
+      }
+      for (const entry of Object.entries(node)) {
+        walk(entry[1], inReplies || entry[0] === 'replies');
+      }
+    })(data, false);
+    return out;
+  }
+
+  function findTokenIn(node) {
+    let token = '';
+    (function walk(n) {
+      if (token || !n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { for (const x of n) { walk(x); if (token) return; } return; }
+      for (const entry of Object.entries(n)) {
+        if (token) return;
+        const k = entry[0];
+        const v = entry[1];
+        if (k === 'continuationCommand' && v && typeof v.token === 'string') { token = v.token; return; }
+        if (k === 'nextContinuationData' && v && typeof v.continuation === 'string') { token = v.continuation; return; }
+        walk(v);
+      }
+    })(node);
+    return token;
+  }
+
+
+  async function httpGetText(url) {
+    try {
+      const core = await import('@capacitor/core');
+      if (core.CapacitorHttp && core.CapacitorHttp.request) {
+        const r = await core.CapacitorHttp.request({
+          url: url, method: 'GET', responseType: 'text',
+          headers: { 'User-Agent': PICKER_UA }
+        });
+        if (r.status >= 200 && r.status < 300) return typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+        throw new Error('HTTP ' + r.status);
+      }
+    } catch (e) {
+      if (isNative) { /* fall through to fetch as a last resort */ }
+      else if (e && /HTTP /.test(e.message || '')) throw e;
+    }
+    const resp = await fetch(url, { headers: { 'User-Agent': PICKER_UA } });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return resp.text();
+  }
+
+  async function httpPostJson(url, body) {
+    try {
+      const core = await import('@capacitor/core');
+      if (core.CapacitorHttp && core.CapacitorHttp.request) {
+        const r = await core.CapacitorHttp.request({
+          url: url, method: 'POST', data: body, responseType: 'json',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': PICKER_UA }
+        });
+        if (r.status >= 200 && r.status < 300) return typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+        throw new Error('HTTP ' + r.status);
+      }
+    } catch (e) {
+      if (isNative && e && /HTTP /.test(e.message || '')) throw e;
+    }
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return resp.json();
+  }
+
+
+  // No-API-key comment fetching via YouTube's Innertube endpoints.
+  // Videos: generated comments-section continuation token + /next.
+  // Community posts: /browse FEpost_detail (params built from channel + post
+  // IDs) to get the comments continuation token, then /browse pages.
+  const FALLBACK_INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+  const FALLBACK_CLIENT_VERSION = '2.20261217.11.00';
+
+  function bytesToBase64(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+  }
+
+  function concatBytes(parts) {
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  }
+
+  function generateCommentContinuation(id) {
+    const idb = new TextEncoder().encode(id);
+    const n = idb.length;
+    const inner = concatBytes([new Uint8Array([0x22, n]), idb, new Uint8Array([0x30, 0x00, 0x78, 0x02])]);
+    const field4 = concatBytes([new Uint8Array([0x22, inner.length]), inner]);
+    const field6 = concatBytes([field4, new Uint8Array([0x30, 0x00])]);
+    const bytes = concatBytes([
+      new Uint8Array([0x12, 2 + n, 0x12, n]), idb,
+      new Uint8Array([0x18, 0x06]),
+      new Uint8Array([0x32, field6.length]), field6,
+      new Uint8Array([0x42, 0x10]), new TextEncoder().encode('comments-section')
+    ]);
+    return bytesToBase64(bytes);
+  }
+
+  function buildPostDetailParams(channelId, postId) {
+    const enc = new TextEncoder();
+    const ch = enc.encode(channelId);
+    const po = enc.encode(postId);
+    const field = (tag, data) => concatBytes([new Uint8Array([tag, data.length]), data]);
+    const inner = concatBytes([field(0x12, ch), field(0x1A, po), field(0x5A, ch)]);
+    const outer = concatBytes([new Uint8Array([0xC2, 0x03, inner.length]), inner]);
+    return bytesToBase64(outer);
+  }
+
+  function collectEntityComments(data, includeReplies) {
+    const out = [];
+    (function walk(node) {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      const p = node.commentEntityPayload;
+      if (p && p.properties) {
+        const props = p.properties;
+        const author = p.author || props.author || {};
+        const name = author.displayName || props.authorButtonA11y || '';
+        const level = typeof props.replyLevel === 'number' ? props.replyLevel : 0;
+        if (name && (level === 0 || includeReplies)) {
+          out.push({
+            author: name,
+            channel: author.channelId || '',
+            text: ((props.content && props.content.content) || '').trim(),
+            time: props.publishedTime || ''
+          });
+        }
+      }
+      for (const v of Object.values(node)) walk(v);
+    })(data);
+    return out;
+  }
+
+  function parseCommentsResponse(data, includeReplies) {
+    const merged = collectComments(data, includeReplies).concat(collectEntityComments(data, includeReplies));
+    const seen = new Set();
+    return merged.filter((c) => {
+      const k = (c.channel || c.author) + '|' + c.text + '|' + c.time;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  }
+
+  function findContinuationItemTokens(node) {
+    const toks = [];
+    (function walk(n) {
+      if (!n || typeof n !== 'object') return;
+      if (Array.isArray(n)) { n.forEach(walk); return; }
+      for (const entry of Object.entries(n)) {
+        if (entry[0] === 'continuationItemRenderer') {
+          const t = findTokenIn(entry[1]);
+          if (t) toks.push(t);
+        }
+        walk(entry[1]);
+      }
+    })(node);
+    return toks;
+  }
+
+  function findLastContinuationToken(data) {
+    const toks = findContinuationItemTokens(data);
+    return toks.length ? toks[toks.length - 1] : '';
+  }
+
+  function findCommentsPanelToken(data) {
+    const panels = (data && data.engagementPanels) || [];
+    for (const panel of panels) {
+      const renderer = panel && panel.engagementPanelSectionListRenderer;
+      if (renderer && /comment/i.test(renderer.targetId || '')) {
+        const toks = findContinuationItemTokens(renderer.content || renderer);
+        if (toks.length) return toks[0];
+      }
+    }
+    for (const panel of panels) {
+      const renderer = panel && panel.engagementPanelSectionListRenderer;
+      if (renderer && JSON.stringify(renderer).indexOf('sortFilterSubMenuRenderer') >= 0) {
+        const toks = findContinuationItemTokens(renderer.content || renderer);
+        if (toks.length) return toks[0];
+      }
+    }
+    return '';
+  }
+
+  function innertubeContext(cfg) {
+    const client = { clientName: 'WEB', clientVersion: cfg.version, platform: 'DESKTOP', hl: 'en', gl: 'US' };
+    if (cfg.visitorData) client.visitorData = cfg.visitorData;
+    return { client: client };
+  }
+
+  function configFromHtml(html) {
+    const km = html.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/);
+    const vm = html.match(/"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"/);
+    const dm = html.match(/"visitorData"\s*:\s*"([^"]+)"/);
+    return {
+      key: km ? km[1] : FALLBACK_INNERTUBE_KEY,
+      version: vm ? vm[1] : FALLBACK_CLIENT_VERSION,
+      visitorData: dm ? dm[1] : ''
+    };
+  }
+
+  async function getInnertubeConfig(seedUrl) {
+    try {
+      return configFromHtml(await httpGetText(seedUrl));
+    } catch (e) {
+      return { key: FALLBACK_INNERTUBE_KEY, version: FALLBACK_CLIENT_VERSION, visitorData: '' };
+    }
+  }
+
+  async function fetchCommentsInnertube(mode, id, includeReplies, onProgress) {
+    const isPost = mode === 'community';
+    const seedUrl = isPost ? 'https://www.youtube.com/post/' + id : 'https://www.youtube.com/watch?v=' + id;
+    let channelId = '';
+    let cfg = null;
+
+    if (isPost) {
+      let seedHtml = '';
+      try {
+        seedHtml = await httpGetText(seedUrl);
+      } catch (e) {
+        throw new Error('Could not load the community post page. Check the link and your connection, then try again.');
+      }
+      const cm = seedHtml.match(/"browseId"\s*:\s*"(UC[0-9A-Za-z_-]{22})"/);
+      if (!cm) throw new Error('Could not identify the post author channel from that link.');
+      channelId = cm[1];
+      cfg = configFromHtml(seedHtml);
+    } else {
+      cfg = await getInnertubeConfig(seedUrl);
+    }
+
+    const context = innertubeContext(cfg);
+    const seen = new Set();
+    const all = [];
+    const pushAll = (batch) => {
+      let added = 0;
+      for (const c of batch) {
+        const k = (c.channel || c.author) + '|' + c.text + '|' + c.time;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        all.push(c);
+        added += 1;
+      }
+      return added;
+    };
+
+    const callInnertube = (endpoint, body) => httpPostJson(
+      'https://www.youtube.com/youtubei/v1/' + endpoint + '?key=' + cfg.key + '&prettyPrint=false',
+      Object.assign({ context: context }, body)
+    );
+
+    async function runContinuationLoop(startToken, preferredEndpoint) {
+      let token = startToken;
+      let pages = 0;
+      while (token && pages < 25) {
+        let response = null;
+        let batch = [];
+        const endpoints = preferredEndpoint === 'browse' ? ['browse', 'next'] : ['next', 'browse'];
+        for (const ep of endpoints) {
+          try {
+            const r = await callInnertube(ep, { continuation: token });
+            const parsed = parseCommentsResponse(r, includeReplies);
+            if (parsed.length) { response = r; batch = parsed; break; }
+            if (!response) response = r;
+          } catch (e) { /* try the other endpoint */ }
+        }
+        if (!response) break;
+        const added = pushAll(batch);
+        pages += 1;
+        if (onProgress) onProgress(Math.min(92, 8 + pages * 9), 'Fetched ' + all.length + ' comments so far…');
+        const nextTok = findLastContinuationToken(response);
+        if (!nextTok || nextTok === token) break;
+        token = nextTok;
+        if (added === 0 && pages > 1) break;
+      }
+      return all.length;
+    }
+
+    if (isPost) {
+      const params = buildPostDetailParams(channelId, id);
+      const detail = await callInnertube('browse', { browseId: 'FEpost_detail', params: params });
+      pushAll(parseCommentsResponse(detail, includeReplies));
+      const startToken = findLastContinuationToken(detail);
+      if (startToken) await runContinuationLoop(startToken, 'browse');
+    } else {
+      await runContinuationLoop(generateCommentContinuation(id), 'next');
+      if (!all.length) {
+        try {
+          const watch = await callInnertube('next', { videoId: id });
+          const panelToken = findCommentsPanelToken(watch);
+          if (panelToken) await runContinuationLoop(panelToken, 'next');
+        } catch (e) { /* empty result handled below */ }
+      }
+    }
+
+    if (!all.length) {
+      throw new Error(isPost
+        ? 'No comments could be fetched from that post (it may have comments turned off, or YouTube blocked the request). Try another post link.'
+        : 'No comments could be fetched from that video (comments may be turned off, or YouTube blocked the request). Try another video link.');
+    }
+    return all;
+  }
+
+  function truncateText(text, max) {
+    const t = (text || '').trim();
+    return t.length > max ? t.slice(0, max - 1) + '…' : t;
+  }
+
+  function confettiBurst() {
+    if (!winnerConfetti) return;
+    winnerConfetti.innerHTML = '';
+    const cols = ['#4285F4', '#EA4335', '#FBBC05', '#34A853', '#FF7444', '#B7BDF7'];
+    for (let i = 0; i < 28; i++) {
+      const s = document.createElement('span');
+      s.className = 'pick-confetti-piece';
+      s.style.left = (Math.random() * 100) + '%';
+      s.style.background = cols[i % cols.length];
+      s.style.animationDelay = (Math.random() * 0.35) + 's';
+      s.style.transform = 'rotate(' + Math.round(Math.random() * 180) + 'deg)';
+      winnerConfetti.appendChild(s);
+    }
+    setTimeout(() => { winnerConfetti.innerHTML = ''; }, 2400);
+  }
+
+  function pickWinner() {
+    if (pickerBusy || !pickerParticipants.length) return;
+    if (winnerZone) winnerZone.hidden = false;
+    if (winnerCard) winnerCard.classList.remove('is-picked');
+    if (pickWinnerBtn) pickWinnerBtn.disabled = true;
+    let delay = 45;
+    let elapsed = 0;
+    const step = () => {
+      const p = pickerParticipants[Math.floor(Math.random() * pickerParticipants.length)];
+      if (winnerName) winnerName.textContent = p.name;
+      if (winnerComment) {
+        winnerComment.textContent = p.sampleText ? ('“' + truncateText(p.sampleText, 140) + '”') : '';
+      }
+      elapsed += delay;
+      delay = Math.min(340, delay * 1.22);
+      if (elapsed < 2800) {
+        setTimeout(step, delay);
+        return;
+      }
+      if (winnerName) winnerName.textContent = p.name;
+      if (winnerComment) {
+        winnerComment.textContent = p.sampleText ? ('“' + truncateText(p.sampleText, 180) + '”') : '';
+      }
+      if (winnerCard) {
+        winnerCard.classList.remove('is-picked');
+        void winnerCard.offsetWidth;
+        winnerCard.classList.add('is-picked');
+      }
+      confettiBurst();
+      if (pickWinnerLabel) pickWinnerLabel.textContent = 'Pick again';
+      if (pickWinnerBtn) pickWinnerBtn.disabled = false;
+      setPickerStatus('Winner selected from ' + pickerParticipants.length + ' entr' + (pickerParticipants.length === 1 ? 'y' : 'ies') + '. Congratulations, ' + p.name + '!', 'ok');
+    };
+    step();
+  }
+
+  async function handlePickerFetch() {
+    const raw = pickerUrlInput ? pickerUrlInput.value.trim() : '';
+    if (!raw) {
+      setPickerStatus('Paste a video or community post link first.', 'error');
+      if (pickerUrlInput) pickerUrlInput.focus();
+      return;
+    }
+    const postId = extractPostId(raw);
+    const videoId = extractVideoId(raw);
+    let mode = pickerMode;
+    if (postId) { mode = 'community'; setPickerMode('community'); }
+    else if (videoId) { mode = 'video'; setPickerMode('video'); }
+
+    if (mode === 'community' && !postId) {
+      setPickerStatus('That does not look like a community post link — it should contain /post/…', 'error');
+      return;
+    }
+    if (mode === 'video' && !videoId) {
+      setPickerStatus('Could not find a video ID in that link.', 'error');
+      return;
+    }
+
+    pickerParticipants = [];
+    pickerCommentCount = 0;
+    if (pickerStats) pickerStats.hidden = true;
+    if (participantsList) participantsList.hidden = true;
+    if (winnerZone) winnerZone.hidden = true;
+    if (pickWinnerLabel) pickWinnerLabel.textContent = 'Pick a winner';
+    setPickerBusy(true);
+    setPickerProgress(5, 'Fetching comments…');
+    setPickerStatus('Fetching comments…', '');
+
+    const includeReplies = optReplies ? optReplies.checked : true;
+    const uniqueOnly = optUnique ? optUnique.checked : true;
+    const onProgress = (pct, text) => setPickerProgress(pct, text);
+
+    try {
+      let comments = null;
+      const targetId = mode === 'community' ? postId : videoId;
+      const targetUrl = mode === 'community'
+        ? 'https://www.youtube.com/post/' + postId
+        : 'https://www.youtube.com/watch?v=' + videoId;
+
+      if (isNative) {
+        // Primary path (from the CommunityPicker APK): a hidden native
+        // WebView loads the page, injects extractor.js, and harvests
+        // comments as the page itself downloads/scrolls them.
+        let creepTimer = null;
+        let creepPct = 8;
+        try {
+          const core = await import('@capacitor/core');
+          const Harvester = core.registerPlugin('CommentHarvester');
+          setPickerProgress(8, 'Opening the page and loading comments… this can take a minute.');
+          creepTimer = setInterval(() => {
+            if (creepPct < 92) creepPct += (92 - creepPct) * 0.03 + 0.4;
+            setPickerProgress(Math.min(92, creepPct), 'Loading comments — scrolling through the page…');
+          }, 250);
+          const res = await Harvester.harvest({
+            url: targetUrl,
+            postId: targetId,
+            wantNewest: true,
+            timeoutSec: 150,
+            maxItems: 5000
+          });
+          if (res && res.error) console.warn('CommentHarvester:', res.error);
+          const items = (res && res.items) || [];
+          if (items.length) {
+            comments = items.map((it) => ({
+              author: it.name || it.handle || '',
+              channel: it.channelId || it.handle || '',
+              text: it.text || '',
+              time: it.published || '',
+              isReply: !!it.isReply
+            })).filter((c) => includeReplies || !c.isReply);
+          }
+        } catch (e) {
+          comments = null; // fall through to the direct Innertube fetch below
+        } finally {
+          if (creepTimer) clearInterval(creepTimer);
+        }
+      }
+
+      if (!comments || !comments.length) {
+        if (mode === 'community') {
+          comments = await fetchCommentsInnertube('community', postId, includeReplies, onProgress);
+        } else {
+          comments = await fetchCommentsInnertube('video', videoId, includeReplies, onProgress);
+        }
+      }
+      if (!comments.length) throw new Error('No comments were found on that link.');
+
+      pickerCommentCount = comments.length;
+      pickerParticipants = buildParticipants(comments, uniqueOnly);
+      setPickerProgress(100, 'Done — ' + comments.length + ' comments fetched.');
+      renderParticipants();
+      setPickerStatus(
+        'Fetched ' + comments.length + ' comments · ' + pickerParticipants.length + ' ' +
+        (uniqueOnly ? 'unique participants' : 'entries') + '. Ready to pick a winner.',
+        'ok'
+      );
+    } catch (err) {
+      const suffix = isNative
+        ? ''
+        : ' Note: live comment fetching works in the Android app — this browser preview is blocked by CORS.';
+      setPickerStatus((err.message || 'Could not fetch comments.') + suffix, 'error');
+    } finally {
+      setPickerBusy(false);
+      setTimeout(() => { if (pickerProgressWrap) pickerProgressWrap.hidden = true; }, 1200);
+    }
+  }
+
+  async function handlePickerPaste() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && pickerUrlInput) {
+        pickerUrlInput.value = text.trim();
+        pickerUrlInput.focus();
+        setPickerStatus('Link pasted. Press “Fetch comments”.', '');
+      } else {
+        setPickerStatus('Clipboard is empty.', 'error');
+      }
+    } catch (e) {
+      if (pickerUrlInput) pickerUrlInput.focus();
+      setPickerStatus('Could not read clipboard automatically. Press Ctrl+V to paste.', '');
+    }
+  }
+
+  // Exposed for automated checks of the pure parsing helpers.
+  window.ThumbGrabPicker = {
+    extractVideoId: extractVideoId,
+    extractPostId: extractPostId,
+    collectComments: collectComments,
+    collectEntityComments: collectEntityComments,
+    parseCommentsResponse: parseCommentsResponse,
+    buildParticipants: buildParticipants,
+    generateCommentContinuation: generateCommentContinuation,
+    buildPostDetailParams: buildPostDetailParams
+  };
+
   // ---------- Init ----------
   resetAll();
   setThumbFormat('JPG');
+  setPickerMode('video');
   urlInput.focus();
 })();

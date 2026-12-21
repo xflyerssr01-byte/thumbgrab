@@ -216,11 +216,381 @@ def _preview_data_url(img, max_size=320) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
+# ---------------- Comment Picker (no API key, via Innertube) ----------------
+
+PICKER_FALLBACK_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+PICKER_FALLBACK_VERSION = "2.20261217.11.00"
+PICKER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+)
+
+
+def extract_post_id(url: str):
+    if not url:
+        return None
+    m = re.search(r"/post/([A-Za-z0-9_-]+)", url)
+    return m.group(1) if m else None
+
+
+def _picker_session():
+    session = requests.Session()
+    session.headers.update({"User-Agent": PICKER_UA, "Accept-Language": "en-US,en;q=0.9"})
+    return session
+
+
+def _innertube_config(session, seed_url=None, html=None):
+    key, version, visitor = "", "", ""
+    if html is None and seed_url:
+        try:
+            resp = session.get(seed_url, timeout=20)
+            html = resp.text if resp.status_code == 200 else ""
+        except Exception:
+            html = ""
+    if html:
+        m = re.search(r'"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"', html)
+        if m:
+            key = m.group(1)
+        m = re.search(r'"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"', html)
+        if m:
+            version = m.group(1)
+        m = re.search(r'"visitorData"\s*:\s*"([^"]+)"', html)
+        if m:
+            visitor = m.group(1)
+    return {
+        "key": key or PICKER_FALLBACK_KEY,
+        "version": version or PICKER_FALLBACK_VERSION,
+        "visitorData": visitor or "",
+    }
+
+
+def _innertube_context(cfg):
+    client = {
+        "clientName": "WEB",
+        "clientVersion": cfg["version"],
+        "platform": "DESKTOP",
+        "hl": "en",
+        "gl": "US",
+    }
+    if cfg.get("visitorData"):
+        client["visitorData"] = cfg["visitorData"]
+    return {"client": client}
+
+
+def _innertube_post(session, cfg, endpoint, body):
+    url = f"https://www.youtube.com/youtubei/v1/{endpoint}?key={cfg['key']}&prettyPrint=false"
+    payload = {"context": _innertube_context(cfg)}
+    payload.update(body)
+    resp = session.post(url, json=payload, timeout=30)
+    if resp.status_code != 200:
+        raise ValueError(f"YouTube request failed (HTTP {resp.status_code}).")
+    return resp.json()
+
+
+def _text_value(v) -> str:
+    if not isinstance(v, dict):
+        return ""
+    if isinstance(v.get("simpleText"), str):
+        return v["simpleText"]
+    if isinstance(v.get("content"), str):
+        return v["content"]
+    runs = v.get("runs")
+    if isinstance(runs, list):
+        return "".join(r.get("text", "") if isinstance(r, dict) else "" for r in runs)
+    return ""
+
+
+def _collect_classic_comments(data, include_replies):
+    out = []
+    seen = set()
+
+    def walk(node, in_replies):
+        if isinstance(node, dict):
+            cr = node.get("commentRenderer")
+            if isinstance(cr, dict) and isinstance(cr.get("authorText"), dict) and id(cr) not in seen:
+                seen.add(id(cr))
+                name = _text_value(cr.get("authorText"))
+                ep = (cr.get("authorEndpoint") or {}).get("browseEndpoint") or {}
+                if name and (not in_replies or include_replies):
+                    out.append({
+                        "author": name,
+                        "channel": ep.get("browseId", "") or "",
+                        "text": _text_value(cr.get("contentText")).strip(),
+                        "time": _text_value(cr.get("publishedTimeText")),
+                    })
+            for k, v in node.items():
+                walk(v, in_replies or k == "replies")
+        elif isinstance(node, list):
+            for x in node:
+                walk(x, in_replies)
+
+    walk(data, False)
+    return out
+
+
+def _collect_entity_comments(data, include_replies):
+    out = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            p = node.get("commentEntityPayload")
+            if isinstance(p, dict) and isinstance(p.get("properties"), dict):
+                props = p["properties"]
+                author = p.get("author") or props.get("author") or {}
+                if not isinstance(author, dict):
+                    author = {}
+                name = author.get("displayName") or props.get("authorButtonA11y") or ""
+                level = props.get("replyLevel") if isinstance(props.get("replyLevel"), int) else 0
+                content = props.get("content") if isinstance(props.get("content"), dict) else {}
+                if name and (level == 0 or include_replies):
+                    out.append({
+                        "author": name,
+                        "channel": author.get("channelId", "") or "",
+                        "text": (content.get("content") or "").strip(),
+                        "time": props.get("publishedTime") or "",
+                    })
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+
+    walk(data)
+    return out
+
+
+def _parse_comments_response(data, include_replies):
+    merged = _collect_classic_comments(data, include_replies) + _collect_entity_comments(data, include_replies)
+    seen = set()
+    out = []
+    for c in merged:
+        k = (c["channel"] or c["author"]) + "|" + c["text"] + "|" + c["time"]
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(c)
+    return out
+
+
+def _find_token_in(node) -> str:
+    if isinstance(node, dict):
+        cc = node.get("continuationCommand")
+        if isinstance(cc, dict) and isinstance(cc.get("token"), str):
+            return cc["token"]
+        ncd = node.get("nextContinuationData")
+        if isinstance(ncd, dict) and isinstance(ncd.get("continuation"), str):
+            return ncd["continuation"]
+        for v in node.values():
+            t = _find_token_in(v)
+            if t:
+                return t
+    elif isinstance(node, list):
+        for x in node:
+            t = _find_token_in(x)
+            if t:
+                return t
+    return ""
+
+
+def _continuation_item_tokens(node) -> list:
+    toks = []
+
+    def walk(n):
+        if isinstance(n, dict):
+            for k, v in n.items():
+                if k == "continuationItemRenderer":
+                    t = _find_token_in(v)
+                    if t:
+                        toks.append(t)
+                walk(v)
+        elif isinstance(n, list):
+            for x in n:
+                walk(x)
+
+    walk(node)
+    return toks
+
+
+def _last_continuation_token(data) -> str:
+    toks = _continuation_item_tokens(data)
+    return toks[-1] if toks else ""
+
+
+def _comments_panel_token(data) -> str:
+    panels = data.get("engagementPanels") if isinstance(data, dict) else None
+    if not isinstance(panels, list):
+        return ""
+    for wanted in ("comment", "sortFilterSubMenuRenderer"):
+        for panel in panels:
+            if not isinstance(panel, dict):
+                continue
+            renderer = panel.get("engagementPanelSectionListRenderer")
+            if not isinstance(renderer, dict):
+                continue
+            if wanted == "comment":
+                if "comment" not in str(renderer.get("targetId") or "").lower():
+                    continue
+            elif "sortFilterSubMenuRenderer" not in json.dumps(renderer):
+                continue
+            toks = _continuation_item_tokens(renderer.get("content") or renderer)
+            if toks:
+                return toks[0]
+    return ""
+
+
+def _generate_comment_continuation(vid: str) -> str:
+    idb = vid.encode()
+    n = len(idb)
+    inner = bytes([0x22, n]) + idb + bytes([0x30, 0x00, 0x78, 0x02])
+    field4 = bytes([0x22, len(inner)]) + inner
+    field6 = field4 + bytes([0x30, 0x00])
+    raw = (
+        bytes([0x12, 2 + n, 0x12, n]) + idb
+        + bytes([0x18, 0x06])
+        + bytes([0x32, len(field6)]) + field6
+        + bytes([0x42, 0x10]) + b"comments-section"
+    )
+    return base64.b64encode(raw).decode()
+
+
+def _build_post_detail_params(channel_id: str, post_id: str) -> str:
+    def field(tag, data: bytes) -> bytes:
+        return bytes([tag, len(data)]) + data
+
+    inner = field(0x12, channel_id.encode()) + field(0x1A, post_id.encode()) + field(0x5A, channel_id.encode())
+    outer = bytes([0xC2, 0x03, len(inner)]) + inner
+    return base64.b64encode(outer).decode()
+
+
+def build_participants(comments, unique_only):
+    order = []
+    by_key = {}
+    for idx, c in enumerate(comments):
+        base = c.get("channel") or c.get("author") or f"user{idx}"
+        key = base if unique_only else f"{base}::{idx}"
+        entry = by_key.get(key)
+        if entry is None:
+            entry = {
+                "name": c.get("author") or "Unknown",
+                "count": 0,
+                "sampleText": c.get("text") or "",
+            }
+            by_key[key] = entry
+            order.append(entry)
+        entry["count"] += 1
+        if not entry["sampleText"] and c.get("text"):
+            entry["sampleText"] = c["text"]
+    return order
+
+
+def fetch_comments_innertube(mode, pid, include_replies, progress_cb=None, max_pages=25):
+    """Fetch comments without any API key (video: /next, post: /browse)."""
+    session = _picker_session()
+    is_post = mode == "community"
+    seed_url = f"https://www.youtube.com/post/{pid}" if is_post else f"https://www.youtube.com/watch?v={pid}"
+
+    channel_id = ""
+    cfg = None
+    if is_post:
+        try:
+            page_resp = session.get(seed_url, timeout=30)
+            page_html = page_resp.text if page_resp.status_code == 200 else ""
+        except Exception:
+            page_html = ""
+        if not page_html:
+            raise ValueError("Could not load the community post page. Check the link and your connection, then try again.")
+        m = re.search(r'"browseId"\s*:\s*"(UC[0-9A-Za-z_-]{22})"', page_html)
+        if not m:
+            raise ValueError("Could not identify the post author channel from that link.")
+        channel_id = m.group(1)
+        cfg = _innertube_config(session, html=page_html)
+    else:
+        cfg = _innertube_config(session, seed_url=seed_url)
+
+    seen = set()
+    all_comments = []
+
+    def push_all(batch):
+        added = 0
+        for c in batch:
+            k = (c["channel"] or c["author"]) + "|" + c["text"] + "|" + c["time"]
+            if k in seen:
+                continue
+            seen.add(k)
+            all_comments.append(c)
+            added += 1
+        return added
+
+    def run_loop(start_token, preferred):
+        token = start_token
+        pages = 0
+        while token and pages < max_pages:
+            response = None
+            batch = []
+            endpoints = ["browse", "next"] if preferred == "browse" else ["next", "browse"]
+            for ep in endpoints:
+                try:
+                    r = _innertube_post(session, cfg, ep, {"continuation": token})
+                    parsed = _parse_comments_response(r, include_replies)
+                    if parsed:
+                        response = r
+                        batch = parsed
+                        break
+                    if response is None:
+                        response = r
+                except Exception:
+                    continue
+            if response is None:
+                break
+            added = push_all(batch)
+            pages += 1
+            if progress_cb:
+                progress_cb(min(92, 8 + pages * 9), f"Fetched {len(all_comments)} comments so far…")
+            next_tok = _last_continuation_token(response)
+            if not next_tok or next_tok == token:
+                break
+            token = next_tok
+            if added == 0 and pages > 1:
+                break
+
+    if is_post:
+        params = _build_post_detail_params(channel_id, pid)
+        detail = _innertube_post(session, cfg, "browse", {"browseId": "FEpost_detail", "params": params})
+        push_all(_parse_comments_response(detail, include_replies))
+        start_token = _last_continuation_token(detail)
+        if start_token:
+            run_loop(start_token, "browse")
+    else:
+        run_loop(_generate_comment_continuation(pid), "next")
+        if not all_comments:
+            try:
+                watch = _innertube_post(session, cfg, "next", {"videoId": pid})
+                panel_token = _comments_panel_token(watch)
+                if panel_token:
+                    run_loop(panel_token, "next")
+            except Exception:
+                pass
+
+    if not all_comments:
+        if is_post:
+            raise ValueError(
+                "No comments could be fetched from that post (it may have comments turned off, "
+                "or YouTube blocked the request). Try another post link."
+            )
+        raise ValueError(
+            "No comments could be fetched from that video (comments may be turned off, "
+            "or YouTube blocked the request). Try another video link."
+        )
+    return all_comments
+
+
 class Backend(QObject):
     """Bridge exposed to the HTML/JS frontend via QWebChannel."""
 
     thumbnailReady = pyqtSignal(str)  # JSON payload
     saveFinished = pyqtSignal(str)  # JSON payload
+    pickerProgress = pyqtSignal(str)  # JSON payload {pct, text}
+    pickerReady = pyqtSignal(str)  # JSON payload
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -342,6 +712,54 @@ class Backend(QObject):
                     "size_bytes": len(result["bytes"]),
                 }
             )
+        )
+
+
+    # ---------- Comment Picker ----------
+
+    @pyqtSlot(str, bool, bool)
+    def fetchPickerComments(self, url: str, include_replies: bool, unique_only: bool):
+        """Fetch video/post comments in a background thread (no API key)."""
+        thread = threading.Thread(
+            target=self._picker_worker,
+            args=(url or "", bool(include_replies), bool(unique_only)),
+            daemon=True,
+        )
+        thread.start()
+
+    def _picker_worker(self, url: str, include_replies: bool, unique_only: bool):
+        post_id = extract_post_id(url)
+        video_id = extract_video_id(url)
+        if post_id:
+            mode, pid = "community", post_id
+        elif video_id:
+            mode, pid = "video", video_id
+        else:
+            self.pickerReady.emit(
+                json.dumps({
+                    "ok": False,
+                    "error": "Paste a YouTube video link (watch/shorts) or a community post link (contains /post/…).",
+                })
+            )
+            return
+
+        def progress(pct, text):
+            self.pickerProgress.emit(json.dumps({"pct": int(pct), "text": text}))
+
+        try:
+            comments = fetch_comments_innertube(mode, pid, include_replies, progress)
+        except Exception as e:
+            self.pickerReady.emit(json.dumps({"ok": False, "error": str(e)}))
+            return
+
+        participants = build_participants(comments, unique_only)
+        self.pickerReady.emit(
+            json.dumps({
+                "ok": True,
+                "total": len(comments),
+                "unique": bool(unique_only),
+                "participants": participants,
+            })
         )
 
 
