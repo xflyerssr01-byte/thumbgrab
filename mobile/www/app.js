@@ -110,6 +110,8 @@ import * as TUtils from './transcribe-utils.js';
   let transcribeFileObj = null;
   let lastTranscript = null;
   let transcriberPromise = null;
+  let nativeTranscriber = null;
+  let nativeProgressWired = false;
 
   const isNative = !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
 
@@ -1355,9 +1357,64 @@ import * as TUtils from './transcribe-utils.js';
     if (text && transcribeProgressText) transcribeProgressText.textContent = text;
   }
 
+  async function getNativeTranscriber() {
+    if (!isNative) return null;
+    if (nativeTranscriber) return nativeTranscriber;
+    try {
+      const core = await import('@capacitor/core');
+      const plugin = core.registerPlugin('AudioTranscribe');
+      if (!plugin || typeof plugin.pickAndTranscribeFile !== 'function') return null;
+      nativeTranscriber = plugin;
+      if (!nativeProgressWired) {
+        nativeProgressWired = true;
+        try {
+          plugin.addListener('transcribeProgress', (e) => {
+            if (transcribeBusy && e) setTranscribeProgress(e.pct, e.text);
+          });
+        } catch (err) { /* progress events are best-effort */ }
+      }
+      return nativeTranscriber;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function startNativeTranscription(kind, value) {
+    const plugin = await getNativeTranscriber();
+    if (!plugin) return false;
+    const language = transcribeLangSelect ? transcribeLangSelect.value : '';
+    lastTranscript = null;
+    if (transcribeResult) transcribeResult.hidden = true;
+    setTranscribeBusy(true);
+    setTranscribeProgress(5, kind === 'file' ? 'Preparing your file…' : 'Preparing your link…');
+    setTranscribeStatus(kind === 'file' ? 'Transcribing your file…' : 'Transcribing from link…', '');
+    try {
+      const res = kind === 'file'
+        ? await plugin.pickAndTranscribeFile({ language: language })
+        : await plugin.transcribeYoutube({ url: value, language: language });
+      if (res && res.cancelled) {
+        setTranscribeStatus('No file chosen. Pick a file, or switch to Link and paste a URL.', '');
+        return true;
+      }
+      setTranscribeProgress(100, 'Done.');
+      renderTranscribeResult(res);
+      setTranscribeStatus('Transcription ready — copy it or save it as .txt / .srt.', 'ok');
+    } catch (err) {
+      setTranscribeStatus((err && err.message) ? err.message : 'Transcription failed.', 'error');
+    } finally {
+      setTranscribeBusy(false);
+      setTimeout(() => { if (transcribeProgressWrap) transcribeProgressWrap.hidden = true; }, 900);
+    }
+    return true;
+  }
+
   function requestTranscribeFile() {
     if (transcribeBusy) return;
     setTranscribeMode(transcribeMode || 'file');
+    if (isNative) {
+      startNativeTranscription('file', null);
+      return;
+    }
     if (transcribeFileInput) transcribeFileInput.click();
   }
 
@@ -1761,6 +1818,12 @@ import * as TUtils from './transcribe-utils.js';
 
   async function startTranscription(kind, value) {
     if (transcribeBusy) return;
+    // On Android the native plugin handles links (captions or audio download
+    // + Vosk); the JS flow below remains the browser-preview fallback.
+    if (isNative && kind === 'url') {
+      const handled = await startNativeTranscription('url', value);
+      if (handled) return;
+    }
     const language = transcribeLangSelect ? transcribeLangSelect.value : '';
     lastTranscript = null;
     if (transcribeResult) transcribeResult.hidden = true;
