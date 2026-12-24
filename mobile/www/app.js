@@ -1518,12 +1518,21 @@ import * as TUtils from './transcribe-utils.js';
       lastNativeError = 'Native: ' + ((err && err.message) ? err.message : err);
       setTranscribeBusy(false);
       if (transcribeProgressWrap) transcribeProgressWrap.hidden = true;
-      // Fall back to the in-WebView engine for the same file.
-      nativeFileFallbackActive = true;
-      try {
-        await startTranscription('file', file);
-      } finally {
-        nativeFileFallbackActive = false;
+      // The in-WebView (JS/WASM) engine is far too slow on a phone and made
+      // native failures look like endless hangs. Only fall back to it when
+      // the native decoder simply cannot read this container/codec format;
+      // for every other native failure, surface the real error immediately.
+      const msg = lastNativeError;
+      const decodeOnly = /no audio track|no decoder|could not open that media|decoding stalled|sample rate|unsupported wav|not a readable wav/i.test(msg);
+      if (decodeOnly) {
+        nativeFileFallbackActive = true;
+        try {
+          await startTranscription('file', file);
+        } finally {
+          nativeFileFallbackActive = false;
+        }
+      } else {
+        setTranscribeStatus('Transcription failed: ' + msg + '. Please try a shorter or different file.', 'error');
       }
       return;
     }
@@ -1951,7 +1960,7 @@ import * as TUtils from './transcribe-utils.js';
   async function startTranscription(kind, value) {
     if (transcribeBusy) return;
     // On Android the native plugin handles links (captions or audio download
-    // + Vosk); the JS flow below remains the browser-preview fallback.
+    // + whisper.cpp); the JS flow below remains the browser-preview fallback.
     if (isNative && kind === 'url') {
       const handled = await startNativeTranscription('url', value);
       if (handled) return;

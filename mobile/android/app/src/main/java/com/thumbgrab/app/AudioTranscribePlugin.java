@@ -10,6 +10,7 @@ import android.media.MediaFormat;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 import android.util.Base64;
+import android.util.Log;
 
 import androidx.activity.result.ActivityResult;
 
@@ -33,11 +34,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,6 +67,7 @@ import java.util.regex.Pattern;
 @CapacitorPlugin(name = "AudioTranscribe")
 public class AudioTranscribePlugin extends Plugin {
 
+    private static final String TAG = "AudioTranscribe";
     private static final String VR_UA = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
     private static final String DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
     private static final String FALLBACK_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
@@ -585,53 +589,192 @@ public class AudioTranscribePlugin extends Plugin {
     // ------------------------------------------------- decode + recognize
 
     private JSObject decodeAndTranscribe(File media, String language, String sourceLabel, String title) throws Exception {
-        notifyProgress(15, "Extracting audio…");
-        long[] durationUs = new long[]{0};
-        float[] audio = decodeToFloatArray(media, durationUs);
-        if (audio.length < 3200) {
+        String lang = language == null ? "" : language.trim().toLowerCase();
+        notifyProgress(10, "Loading the Whisper model (first time downloads ~43 MB)…");
+        ensureWhisperModel();
+        try {
+            WhisperNative.clearDetectedLanguage();
+        } catch (Throwable ignored) { }
+        int threads = WhisperNative.preferredThreads();
+        Log.i(TAG, "decodeAndTranscribe start file=" + media.getName()
+                + " bytes=" + media.length() + " lang='" + lang + "' threads=" + threads);
+        ChunkTranscriber chunker = new ChunkTranscriber(threads, lang);
+        long durationUs = decodeStreaming(media, chunker);
+        chunker.finish();
+        Log.i(TAG, "decoded samples16k=" + chunker.totalSamples
+                + " windows=" + chunker.windowCount + " segments=" + chunker.segments.size()
+                + " durationUs=" + durationUs);
+        if (chunker.totalSamples < 3200) {
             throw new Exception("No audio could be decoded from that media (less than 0.2s of audio).");
         }
-        notifyProgress(35, "Loading the Whisper model (first time downloads ~43 MB)…");
-        ensureWhisperModel();
-        int threads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
-        String lang = language == null ? "" : language.trim().toLowerCase();
-        notifyProgress(45, "Transcribing on-device…");
-        final boolean[] done = new boolean[]{false};
-        Thread heartbeat = new Thread(() -> {
-            while (!done[0]) {
-                try { Thread.sleep(20000); } catch (InterruptedException ignored) { return; }
-                if (!done[0]) notifyProgress(70, "Transcribing on-device… (still working)");
-            }
-        });
-        heartbeat.setDaemon(true);
-        heartbeat.start();
-        int ret;
-        try {
-            ret = WhisperNative.fullTranscribe(whisperCtx, threads, audio, lang);
-        } finally {
-            done[0] = true;
-        }
-        if (ret != 0) {
-            throw new Exception("Whisper transcription failed (code " + ret + ")");
-        }
-        int count = WhisperNative.getTextSegmentCount(whisperCtx);
-        List<Seg> segs = new ArrayList<>();
-        for (int i = 0; i < count; i++) {
-            String text = cleanCaptionText(WhisperNative.getTextSegment(whisperCtx, i));
-            if (text.isEmpty()) continue;
-            double t0 = WhisperNative.getTextSegmentT0(whisperCtx, i) / 100.0;
-            double t1 = WhisperNative.getTextSegmentT1(whisperCtx, i) / 100.0;
-            segs.add(new Seg(t0, Math.max(t1, t0), text));
-        }
-        if (segs.isEmpty()) {
+        if (chunker.segments.isEmpty()) {
             throw new Exception("No speech could be recognised in that media.");
         }
-        notifyProgress(92, "Almost done…");
-        double duration = durationUs[0] > 0 ? durationUs[0] / 1000000.0 : audio.length / 16000.0;
-        return buildResult(segs, lang, "Whisper tiny (whisper.cpp)", sourceLabel, title, duration);
+        notifyProgress(95, "Almost done…");
+        double duration = durationUs > 0 ? durationUs / 1000000.0 : chunker.totalSamples / 16000.0;
+        return buildResult(chunker.segments, lang, "Whisper tiny (whisper.cpp)", sourceLabel, title, duration);
     }
 
-    private float[] decodeToFloatArray(File media, long[] durationUs) throws Exception {
+    /**
+     * Streams decoded 16 kHz mono samples into the chunk transcriber.
+     * WAV files take a direct RIFF fast path (no MediaCodec quirks, and
+     * MediaExtractor WAV support is missing on some API levels); everything
+     * else goes through MediaExtractor/MediaCodec. Returns duration in us.
+     */
+    private long decodeStreaming(File media, LinearResampler.Sink sink) throws Exception {
+        if (isWavFile(media)) {
+            try {
+                return decodeWav(media, sink);
+            } catch (RuntimeException e) {
+                // Whisper failure mid-stream (or a bug): never fall back and
+                // re-feed the audio through the extractor path.
+                throw e;
+            } catch (Exception e) {
+                Log.w(TAG, "WAV fast path failed, falling back to MediaExtractor", e);
+                // fall through to the generic extractor path
+            }
+        }
+        return decodeViaExtractor(media, sink);
+    }
+
+    private boolean isWavFile(File media) {
+        try (RandomAccessFile raf = new RandomAccessFile(media, "r")) {
+            if (raf.length() < 12) return false;
+            byte[] head = new byte[12];
+            raf.readFully(head);
+            return head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F'
+                    && head[8] == 'W' && head[9] == 'A' && head[10] == 'V' && head[11] == 'E';
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Minimal RIFF/WAVE reader: PCM16/PCM8/PCM24/PCM32/float32, any channels/rate. */
+    private long decodeWav(File media, LinearResampler.Sink sink) throws Exception {
+        int audioFormat = -1;
+        int channels = 0;
+        int sampleRate = 0;
+        int bitsPerSample = 0;
+        long dataBytes = -1;
+        long dataOffset = -1;
+        try (RandomAccessFile raf = new RandomAccessFile(media, "r")) {
+            byte[] riff = new byte[12];
+            raf.readFully(riff);
+            while (raf.getFilePointer() < raf.length()) {
+                String id = readChunkId(raf);
+                long size = readU32LE(raf);
+                long chunkStart = raf.getFilePointer();
+                if ("fmt ".equals(id)) {
+                    audioFormat = readU16LE(raf);
+                    channels = readU16LE(raf);
+                    sampleRate = (int) readU32LE(raf);
+                    raf.skipBytes(6); // byte rate + block align
+                    bitsPerSample = readU16LE(raf);
+                } else if ("data".equals(id)) {
+                    dataOffset = chunkStart;
+                    dataBytes = size;
+                    break;
+                }
+                long skip = size + (size % 2);
+                raf.seek(chunkStart + skip);
+            }
+            if (dataOffset < 0 || channels <= 0 || sampleRate <= 0) {
+                throw new Exception("Not a readable WAV file.");
+            }
+            boolean isFloat = audioFormat == 3;
+            if (!isFloat && audioFormat != 1) {
+                throw new Exception("Unsupported WAV format (audioFormat=" + audioFormat + ").");
+            }
+            int bytesPerSample = Math.max(1, bitsPerSample / 8);
+            long frameBytes = (long) bytesPerSample * channels;
+            if (frameBytes <= 0) {
+                throw new Exception("Unsupported WAV sample format.");
+            }
+            long frames = dataBytes / frameBytes;
+            long durationUs = sampleRate > 0 ? (frames * 1000000L) / sampleRate : 0;
+            if (sink instanceof ChunkTranscriber && durationUs > 0) {
+                ((ChunkTranscriber) sink).totalDurationSec = durationUs / 1000000.0;
+            }
+            LinearResampler resampler = new LinearResampler(sampleRate, 16000);
+            raf.seek(dataOffset);
+            byte[] buf = new byte[64 * 1024];
+            long remaining = Math.min(dataBytes, frames * frameBytes);
+            // Carry a partial frame across read boundaries so frames never split.
+            byte[] pendingBytes = new byte[(int) frameBytes];
+            int pending = 0;
+            while (remaining > 0) {
+                if (pending > 0) System.arraycopy(pendingBytes, 0, buf, 0, pending);
+                int want = (int) Math.min(buf.length - pending, remaining);
+                if (want <= 0) break;
+                int got = raf.read(buf, pending, want);
+                if (got < 0) break;
+                remaining -= got;
+                int total = pending + got;
+                int usable = total - (total % (int) frameBytes);
+                int frameCount = (int) (usable / frameBytes);
+                if (frameCount > 0) {
+                    float[] mono = new float[frameCount];
+                    for (int i = 0; i < frameCount; i++) {
+                        int base = i * (int) frameBytes;
+                        float sum = 0f;
+                        for (int c = 0; c < channels; c++) {
+                            int o = base + c * bytesPerSample;
+                            float v;
+                            if (isFloat && bytesPerSample == 4) {
+                                v = ByteBuffer.wrap(buf, o, 4).order(ByteOrder.LITTLE_ENDIAN).getFloat();
+                            } else if (bytesPerSample == 2) {
+                                v = ((buf[o] & 0xFF) | (buf[o + 1] << 8)) / 32768.0f;
+                            } else if (bytesPerSample == 1) {
+                                v = ((buf[o] & 0xFF) - 128) / 128.0f;
+                            } else if (bytesPerSample == 3) {
+                                int s = (buf[o] & 0xFF) | ((buf[o + 1] & 0xFF) << 8) | (buf[o + 2] << 16);
+                                v = s / 8388608.0f;
+                            } else if (bytesPerSample == 4) {
+                                int s = (buf[o] & 0xFF) | ((buf[o + 1] & 0xFF) << 8)
+                                        | ((buf[o + 2] & 0xFF) << 16) | (buf[o + 3] << 24);
+                                v = s / 2147483648.0f;
+                            } else {
+                                v = 0f;
+                            }
+                            sum += v;
+                        }
+                        mono[i] = sum / channels;
+                    }
+                    resampler.feed(mono, sink);
+                }
+                pending = total - usable;
+                if (pending > 0) System.arraycopy(buf, usable, pendingBytes, 0, pending);
+                if (got == 0 && pending == 0) continue;
+            }
+            resampler.flush(sink);
+            return durationUs;
+        }
+    }
+
+    private String readChunkId(RandomAccessFile raf) throws Exception {
+        byte[] b = new byte[4];
+        raf.readFully(b);
+        return new String(b, StandardCharsets.US_ASCII);
+    }
+
+    private int readU16LE(RandomAccessFile raf) throws Exception {
+        int lo = raf.read();
+        int hi = raf.read();
+        if (lo < 0 || hi < 0) throw new Exception("truncated WAV");
+        return lo | (hi << 8);
+    }
+
+    private long readU32LE(RandomAccessFile raf) throws Exception {
+        long v = 0;
+        for (int i = 0; i < 4; i++) {
+            int b = raf.read();
+            if (b < 0) throw new Exception("truncated WAV");
+            v |= ((long) b) << (8 * i);
+        }
+        return v;
+    }
+
+    private long decodeViaExtractor(File media, LinearResampler.Sink sink) throws Exception {
         MediaExtractor extractor = new MediaExtractor();
         try {
             extractor.setDataSource(media.getAbsolutePath());
@@ -653,8 +796,12 @@ public class AudioTranscribePlugin extends Plugin {
             extractor.release();
             throw new Exception("No audio track was found in that file.");
         }
+        long durationUs = 0;
         if (format.containsKey(MediaFormat.KEY_DURATION)) {
-            durationUs[0] = format.getLong(MediaFormat.KEY_DURATION);
+            durationUs = format.getLong(MediaFormat.KEY_DURATION);
+        }
+        if (sink instanceof ChunkTranscriber && durationUs > 0) {
+            ((ChunkTranscriber) sink).totalDurationSec = durationUs / 1000000.0;
         }
         extractor.selectTrack(trackIndex);
 
@@ -669,18 +816,20 @@ public class AudioTranscribePlugin extends Plugin {
         codec.configure(format, null, null, 0);
         codec.start();
 
-        int inRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+        int inRate = format.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                ? format.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 0;
         int channels = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
                 ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 1;
         int encoding = format.containsKey(MediaFormat.KEY_PCM_ENCODING)
                 ? format.getInteger(MediaFormat.KEY_PCM_ENCODING) : MediaCodecInfoEncoding.PCM_16BIT;
 
-        LinearResampler resampler = new LinearResampler(inRate, 16000);
-        FloatCollector feeder = new FloatCollector();
+        LinearResampler resampler = inRate > 0 ? new LinearResampler(inRate, 16000) : null;
+        boolean anyFed = false;
         boolean sawEos = false;
         boolean outEos = false;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        long lastProgressPts = -1;
+        long lastOutWallMs = System.currentTimeMillis();
+        long fedSamples = 0;
         try {
             while (!outEos) {
                 if (!sawEos) {
@@ -702,40 +851,60 @@ public class AudioTranscribePlugin extends Plugin {
                 }
                 int outIdx = codec.dequeueOutputBuffer(info, 10000);
                 if (outIdx >= 0) {
+                    lastOutWallMs = System.currentTimeMillis();
                     ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
                     if (outBuf == null) {
                         codec.releaseOutputBuffer(outIdx, false);
                         continue;
                     }
                     if (info.size > 0) {
+                        if (resampler == null) {
+                            // Output arrived before any format event; use the
+                            // extractor's rate if we have one, else 44100 guess
+                            // is useless — bail with a clear error.
+                            if (inRate <= 0) {
+                                codec.releaseOutputBuffer(outIdx, false);
+                                throw new Exception("Could not determine the audio sample rate of that file.");
+                            }
+                            resampler = new LinearResampler(inRate, 16000);
+                        }
                         outBuf.position(info.offset);
                         outBuf.limit(info.offset + info.size);
                         float[] mono = toMonoFloat(outBuf, channels, encoding);
-                        resampler.feed(mono, feeder);
-                        if (durationUs[0] > 0 && info.presentationTimeUs > lastProgressPts + 5000000L) {
-                            lastProgressPts = info.presentationTimeUs;
-                            int pct = 55 + (int) (35 * Math.min(1.0, info.presentationTimeUs / (double) durationUs[0]));
-                            notifyProgress(pct, "Transcribing…");
-                        }
+                        fedSamples += mono.length;
+                        anyFed = true;
+                        resampler.feed(mono, sink);
                     }
                     codec.releaseOutputBuffer(outIdx, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outEos = true;
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    lastOutWallMs = System.currentTimeMillis();
                     MediaFormat outFmt = codec.getOutputFormat();
-                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) inRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    int newRate = outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                            ? outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : inRate;
                     if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                     if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) encoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING);
-                    resampler = new LinearResampler(inRate, 16000);
+                    if (newRate > 0 && (resampler == null || newRate != inRate)) {
+                        if (anyFed && resampler != null) resampler.flush(sink);
+                        inRate = newRate;
+                        resampler = new LinearResampler(inRate, 16000);
+                        anyFed = false;
+                    }
+                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (System.currentTimeMillis() - lastOutWallMs > 30000) {
+                        throw new Exception("Audio decoding stalled (the decoder stopped producing audio).");
+                    }
                 }
             }
-            // flush resampler tail
-            resampler.flush(feeder);
+            if (resampler != null) resampler.flush(sink);
         } finally {
             try { codec.stop(); } catch (Exception ignored) { }
             try { codec.release(); } catch (Exception ignored) { }
             extractor.release();
         }
-        return feeder.toFloatArray();
+        Log.i(TAG, "extractor decode done inputFrames(worst-rate)=" + fedSamples
+                + " durationUs=" + durationUs + " mime=" + mime);
+        return durationUs;
     }
 
     private static final class MediaCodecInfoEncoding {
@@ -856,31 +1025,122 @@ public class AudioTranscribePlugin extends Plugin {
         }
     }
 
-    /** Collects 16 kHz mono float samples decoded from the media file. */
-    static class FloatCollector implements LinearResampler.Sink {
-        private float[] buf = new float[1 << 16];
-        private int size = 0;
+    /**
+     * Streaming chunk transcriber: accumulates 16 kHz mono samples into
+     * 30-second windows (whisper's native window), transcribes each window
+     * as soon as it fills, and advances by 25 seconds so the next window
+     * includes 5 seconds of overlap context. Segments starting inside the
+     * overlap region of a non-final window are dropped (they are emitted by
+     * the next window with fuller context), which avoids duplicates while
+     * keeping mid-word cuts rare. Memory stays bounded (~2 MB of audio)
+     * regardless of file length, and progress advances per window.
+     */
+    class ChunkTranscriber implements LinearResampler.Sink {
+        static final int RATE = 16000;
+        static final int WINDOW = 30 * RATE;
+        static final int STRIDE = 25 * RATE;
+        static final int OVERLAP = WINDOW - STRIDE;
+
+        private final int threads;
+        private final String language;
+        private final float[] buf = new float[WINDOW];
+        private int filled = 0;
+        private double windowStartSec = 0;
+        final List<Seg> segments = new ArrayList<>();
+        long totalSamples = 0;
+        int windowCount = 0;
+        double totalDurationSec = 0; // set by decoders when known up front
+
+        ChunkTranscriber(int threads, String language) {
+            this.threads = threads;
+            this.language = language == null ? "" : language;
+        }
 
         @Override
         public void onSamples(float[] mono16k) {
-            ensure(size + mono16k.length);
-            System.arraycopy(mono16k, 0, buf, size, mono16k.length);
-            size += mono16k.length;
+            totalSamples += mono16k.length;
+            int off = 0;
+            while (off < mono16k.length) {
+                int take = Math.min(WINDOW - filled, mono16k.length - off);
+                System.arraycopy(mono16k, off, buf, filled, take);
+                filled += take;
+                off += take;
+                if (filled == WINDOW) {
+                    runWindow(false);
+                }
+            }
         }
 
-        private void ensure(int needed) {
-            if (needed <= buf.length) return;
-            int n = buf.length;
-            while (n < needed) n *= 2;
-            float[] nb = new float[n];
-            System.arraycopy(buf, 0, nb, 0, size);
-            buf = nb;
+        void finish() {
+            if (filled > 0) {
+                runWindow(true);
+                filled = 0;
+            }
         }
 
-        float[] toFloatArray() {
-            float[] out = new float[size];
-            System.arraycopy(buf, 0, out, 0, size);
-            return out;
+        private void runWindow(boolean last) {
+            windowCount++;
+            int len = filled;
+            if (len < 1600) { // <0.1s: whisper would return nothing anyway
+                if (!last) shiftWindow();
+                return;
+            }
+            long t0 = System.currentTimeMillis();
+            int pct;
+            if (totalDurationSec > 0) {
+                double frac = Math.min(1.0, windowStartSec / totalDurationSec);
+                pct = 25 + (int) Math.round(65 * frac);
+            } else {
+                pct = 30 + Math.min(60, windowCount * 4);
+            }
+            notifyProgress(pct, "Transcribing on-device… " + formatClock(windowStartSec));
+            float[] window = (len == WINDOW) ? buf : Arrays.copyOf(buf, len);
+            int ret = WhisperNative.fullTranscribe(whisperCtx, threads, window, language);
+            long ms = System.currentTimeMillis() - t0;
+            if (ret != 0) {
+                throw new RuntimeException("Whisper transcription failed (code " + ret
+                        + " at " + formatClock(windowStartSec) + ")");
+            }
+            int count = WhisperNative.getTextSegmentCount(whisperCtx);
+            int kept = 0;
+            double limitSec = last ? Double.MAX_VALUE : STRIDE / (double) RATE;
+            for (int i = 0; i < count; i++) {
+                String text = cleanCaptionText(WhisperNative.getTextSegment(whisperCtx, i));
+                if (text.isEmpty()) continue;
+                double relStart = WhisperNative.getTextSegmentT0(whisperCtx, i) / 100.0;
+                double relEnd = WhisperNative.getTextSegmentT1(whisperCtx, i) / 100.0;
+                if (relStart >= limitSec) continue;
+                Seg seg = new Seg(windowStartSec + relStart,
+                        windowStartSec + Math.max(relEnd, relStart), text);
+                // Drop exact repeats from the overlap region.
+                if (!segments.isEmpty()) {
+                    Seg prev = segments.get(segments.size() - 1);
+                    if (prev.text.equals(seg.text) && Math.abs(prev.start - seg.start) < 1.0) {
+                        prev.end = Math.max(prev.end, seg.end);
+                        continue;
+                    }
+                }
+                segments.add(seg);
+                kept++;
+            }
+            Log.i(TAG, "window " + windowCount + " start=" + formatClock(windowStartSec)
+                    + " samples=" + len + " segs=" + count + " kept=" + kept + " ms=" + ms
+                    + (last ? " (final)" : ""));
+            if (!last) shiftWindow();
+        }
+
+        private void shiftWindow() {
+            System.arraycopy(buf, STRIDE, buf, 0, OVERLAP);
+            filled = OVERLAP;
+            windowStartSec += STRIDE / (double) RATE;
+        }
+
+        private String formatClock(double sec) {
+            int s = (int) Math.floor(sec);
+            int m = s / 60;
+            int h = m / 60;
+            if (h > 0) return String.format("%d:%02d:%02d", h, m % 60, s % 60);
+            return String.format("%d:%02d", m, s % 60);
         }
     }
 
@@ -911,27 +1171,78 @@ public class AudioTranscribePlugin extends Plugin {
 
     // ------------------------------------------------------------ models
 
+    // Exact size of ggml-tiny-q8_0.bin on Hugging Face (verified via HEAD).
+    private static final long WHISPER_MODEL_BYTES = 43537433L;
+    private static final String WHISPER_MODEL_URL =
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q8_0.bin";
+
+    private boolean isValidWhisperModel(File f) {
+        if (!f.exists() || f.length() != WHISPER_MODEL_BYTES) return false;
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            byte[] magic = new byte[4];
+            raf.readFully(magic);
+            return magic[0] == 'g' && magic[1] == 'g' && magic[2] == 'm' && magic[3] == 'l';
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void downloadWhisperModel(File dir, File model) throws Exception {
+        File tmp = new File(dir, "ggml-tiny-q8_0.bin.tmp");
+        try {
+            notifyProgress(18, "Downloading the Whisper model (first time only, ~43 MB)…");
+            downloadToFile(WHISPER_MODEL_URL, tmp);
+            if (!isValidWhisperModel(tmp)) {
+                throw new Exception("Downloaded Whisper model is incomplete or corrupt"
+                        + " (got " + tmp.length() + " of " + WHISPER_MODEL_BYTES + " bytes).");
+            }
+        } catch (Exception e) {
+            try { tmp.delete(); } catch (Exception ignored) { }
+            throw e;
+        }
+        if (model.exists()) model.delete();
+        if (!tmp.renameTo(model)) {
+            // rename can fail across filesystems on some OEMs; copy instead.
+            try (InputStream in = new BufferedInputStream(new FileInputStream(tmp));
+                 OutputStream out = new BufferedOutputStream(new FileOutputStream(model))) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n > 0) out.write(buf, 0, n);
+                }
+            }
+            try { tmp.delete(); } catch (Exception ignored) { }
+        }
+    }
+
+    private long initWhisperContext(File model) throws Exception {
+        notifyProgress(22, "Loading the Whisper engine…");
+        try {
+            WhisperNative.loadLibrary();
+        } catch (Throwable t) {
+            throw new Exception("Could not load the Whisper native library: " + t.getMessage());
+        }
+        return WhisperNative.initContext(model.getAbsolutePath());
+    }
+
     private void ensureWhisperModel() throws Exception {
         File dir = new File(getContext().getFilesDir(), "whisper-models");
         if (!dir.exists()) dir.mkdirs();
         File model = new File(dir, "ggml-tiny-q8_0.bin");
-        if (!model.exists() || model.length() < 10000000L) {
-            notifyProgress(18, "Downloading the Whisper model (first time only, ~43 MB)…");
-            File tmp = new File(dir, "ggml-tiny-q8_0.bin.tmp");
-            downloadToFile("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q8_0.bin", tmp);
+        if (!isValidWhisperModel(model)) {
+            // Covers first run and any truncated download saved by older builds.
             if (model.exists()) model.delete();
-            if (!tmp.renameTo(model)) {
-                throw new Exception("Could not save the downloaded Whisper model");
-            }
+            downloadWhisperModel(dir, model);
         }
         if (whisperCtx == 0) {
-            notifyProgress(45, "Loading the Whisper engine…");
-            try {
-                WhisperNative.loadLibrary();
-            } catch (Throwable t) {
-                throw new Exception("Could not load the Whisper native library: " + t.getMessage());
+            long ctx = initWhisperContext(model);
+            if (ctx == 0) {
+                // Size/magic looked right but whisper rejects it: fetch a
+                // fresh copy once before giving up.
+                Log.w(TAG, "whisper init failed for seemingly-valid model; re-downloading");
+                downloadWhisperModel(dir, model);
+                ctx = initWhisperContext(model);
             }
-            long ctx = WhisperNative.initContext(model.getAbsolutePath());
             if (ctx == 0) {
                 throw new Exception("Whisper failed to load the model file (its download may be corrupt) — please clear the app storage and retry");
             }
@@ -967,6 +1278,9 @@ public class AudioTranscribePlugin extends Plugin {
             }
         } finally {
             conn.disconnect();
+        }
+        if (total > 0 && done != total) {
+            throw new Exception("model download incomplete (got " + done + " of " + total + " bytes)");
         }
     }
 
