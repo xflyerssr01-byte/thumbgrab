@@ -3,8 +3,8 @@
 ThumbGrab downloads **high-quality YouTube thumbnails** (JPG / PNG / GIF) from a video link, picks random giveaway winners from **video and community-post comments**, and **transcribes videos** from a file upload or a link — on Windows and Android, with **no API key** required.
 
 - **Windows:** download the ready-to-run app from the [v3.0.0 release](https://github.com/xflyerssr01-byte/thumbgrab/releases/tag/v3.0.0) (`ThumbGrab-v3.0.0-windows.zip` — unzip and run `ThumbGrab.exe`, no Python needed; transcription runs via the bundled `ThumbGrabTranscribeWorker.exe`, keep the two together), or run from source with `python main.py`.
-- **Android:** install `ThumbGrab-v3.0.0-android.apk` from the same release (Capacitor app; source in `mobile/`).
-- Earlier builds remain available in the [v2.0.0](https://github.com/xflyerssr01-byte/thumbgrab/releases/tag/v2.0.0) and [v1.0.0](https://github.com/xflyerssr01-byte/thumbgrab/releases/tag/v1.0.0) releases.
+- **Android:** install [`ThumbGrab-v3.0.1-android.apk`](https://github.com/xflyerssr01-byte/thumbgrab/releases/download/v3.0.1/ThumbGrab-v3.0.1-android.apk) (Capacitor app; source in `mobile/`). v3.0.1 fixes on-device Whisper loading and makes YouTube links work with **or without** captions (audio-track download + on-device transcription fallback).
+- Earlier builds remain available in the [v3.0.0](https://github.com/xflyerssr01-byte/thumbgrab/releases/tag/v3.0.0), [v2.0.0](https://github.com/xflyerssr01-byte/thumbgrab/releases/tag/v2.0.0) and [v1.0.0](https://github.com/xflyerssr01-byte/thumbgrab/releases/tag/v1.0.0) releases.
 
 ## Features
 - Paste a YouTube link (supports `youtube.com/watch`, `youtu.be`, Shorts, embed, and raw video IDs)

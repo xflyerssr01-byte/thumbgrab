@@ -185,7 +185,8 @@ export function buildTimedtextUrl(baseUrl, fmt) {
 // caption URLs issued to this client download without a PO token.
 export const ANDROID_VR_UA = 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip';
 
-export function buildAndroidVrPlayerRequest(videoId, visitorData, apiKey) {
+export function buildAndroidVrPlayerRequest(videoId, visitorData, apiKey, options) {
+  const opts = options || {};
   const client = {
     clientName: 'ANDROID_VR',
     clientVersion: '1.65.10',
@@ -198,14 +199,17 @@ export function buildAndroidVrPlayerRequest(videoId, visitorData, apiKey) {
     hl: 'en',
     gl: 'US'
   };
-  if (visitorData) client.visitorData = visitorData;
+  if (visitorData && !opts.noVisitor) client.visitorData = visitorData;
   const headers = {
     'User-Agent': ANDROID_VR_UA,
     'X-YouTube-Client-Name': '28',
     'X-YouTube-Client-Version': '1.65.10',
     'Content-Type': 'application/json'
   };
-  if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+  if (visitorData && !opts.noVisitor) headers['X-Goog-Visitor-Id'] = visitorData;
+  if (opts.minimalHeaders) {
+    delete headers['X-Goog-Visitor-Id'];
+  }
   return {
     url: 'https://www.youtube.com/youtubei/v1/player?key=' + apiKey + '&prettyPrint=false',
     headers: headers,
@@ -216,6 +220,36 @@ export function buildAndroidVrPlayerRequest(videoId, visitorData, apiKey) {
       racyCheckOk: true,
       contentCheckOk: true
     }
+  };
+}
+
+// Pick the best downloadable audio format from a player response.
+// Prefers audio-only MP4 (itag 140), then other audio-only, then muxed 18.
+export function extractAudioFormat(playerData) {
+  const sd = (playerData && playerData.streamingData) || {};
+  const lists = [sd.adaptiveFormats || [], sd.formats || []];
+  const withUrl = [];
+  lists.forEach((list) => {
+    (Array.isArray(list) ? list : []).forEach((f) => {
+      if (f && f.url) withUrl.push(f);
+    });
+  });
+  function pick(pred) {
+    for (const f of withUrl) if (pred(f)) return f;
+    return null;
+  }
+  const mimeOf = (f) => String(f.mimeType || '').toLowerCase();
+  const chosen =
+    pick((f) => f.itag === 140 && mimeOf(f).indexOf('audio/') === 0) ||
+    pick((f) => mimeOf(f).indexOf('audio/mp4') === 0) ||
+    pick((f) => mimeOf(f).indexOf('audio/') === 0) ||
+    pick((f) => f.itag === 18);
+  if (!chosen) return null;
+  return {
+    url: chosen.url,
+    mimeType: chosen.mimeType || '',
+    itag: chosen.itag,
+    contentLength: parseInt(chosen.contentLength || '0', 10) || 0
   };
 }
 

@@ -1419,7 +1419,8 @@ import * as TUtils from './transcribe-utils.js';
     if (!videoId) {
       throw new Error('Only YouTube links work here. For other videos, download the file and use the File option.');
     }
-    setTranscribeProgress(15, 'Looking for captions for this video…');
+    const errors = [];
+    setTranscribeProgress(12, 'Looking for captions for this video…');
     let visitorData = '';
     let apiKey = FALLBACK_INNERTUBE_KEY;
     let pageHtml = '';
@@ -1430,58 +1431,134 @@ import * as TUtils from './transcribe-utils.js';
       if (vm) visitorData = vm[1];
       const km = pageHtml.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/);
       if (km) apiKey = km[1];
-    } catch (e) { /* visitorData / api key are optional niceties */ }
+    } catch (e) {
+      errors.push('watch page: ' + (e.message || e));
+    }
 
     let tracks = [];
-    try {
-      const req = TUtils.buildAndroidVrPlayerRequest(videoId, visitorData, apiKey);
-      const data = await httpPostPlayerVR(req);
-      tracks = TUtils.extractPlayerCaptionTracks(data);
-      title = (data && data.videoDetails && data.videoDetails.title) || '';
-    } catch (e) {
-      tracks = [];
+    let playerData = null;
+    const notePlayer = (data) => {
+      if (!data) return;
+      if (!title) title = (data.videoDetails && data.videoDetails.title) || '';
+      const t = TUtils.extractPlayerCaptionTracks(data);
+      if (t.length && !tracks.length) tracks = t;
+      if (!playerData && data.streamingData) playerData = data;
+    };
+
+    // Strategy 1+2: ANDROID_VR player (with, then without, visitorData).
+    const vrAttempts = [
+      { label: 'VR player', req: TUtils.buildAndroidVrPlayerRequest(videoId, visitorData, apiKey) },
+      { label: 'VR player (no visitor)', req: TUtils.buildAndroidVrPlayerRequest(videoId, '', apiKey, { noVisitor: true, minimalHeaders: true }) }
+    ];
+    for (const attempt of vrAttempts) {
+      try {
+        const data = await httpPostPlayerVR(attempt.req);
+        notePlayer(data);
+        if (tracks.length) break;
+        errors.push(attempt.label + ': no caption tracks in response');
+      } catch (e) {
+        errors.push(attempt.label + ': ' + (e.message || e));
+      }
     }
+
+    // Strategy 3: simple fetch (no preflight headers) — browser-preview friendly.
+    if (!tracks.length) {
+      try {
+        const req = TUtils.buildAndroidVrPlayerRequest(videoId, visitorData, apiKey);
+        notePlayer(await httpPostPlayerSimple(req));
+        if (!tracks.length) errors.push('simple fetch player: no caption tracks in response');
+      } catch (e) {
+        errors.push('simple fetch player: ' + (e.message || e));
+      }
+    }
+
+    // Strategy 4: WEB player via the proven picker transport.
+    if (!tracks.length) {
+      try {
+        const webClient = {
+          clientName: 'WEB', clientVersion: FALLBACK_CLIENT_VERSION,
+          platform: 'DESKTOP', hl: 'en', gl: 'US'
+        };
+        if (visitorData) webClient.visitorData = visitorData;
+        const data = await httpPostJson(
+          'https://www.youtube.com/youtubei/v1/player?key=' + apiKey + '&prettyPrint=false',
+          {
+            context: { client: webClient },
+            videoId: videoId,
+            playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
+            racyCheckOk: true,
+            contentCheckOk: true
+          }
+        );
+        notePlayer(data);
+        if (!tracks.length) errors.push('WEB player: no caption tracks in response');
+      } catch (e) {
+        errors.push('WEB player: ' + (e.message || e));
+      }
+    }
+
+    // Strategy 5: caption tracks scraped from the watch page.
     if (!tracks.length && pageHtml) {
       const ex = TUtils.extractCaptionTracksFromHtml(pageHtml);
       tracks = ex.tracks;
       if (!title) title = ex.title;
-    }
-    if (!tracks.length) {
-      throw new Error('No captions are available for that video. Videos without captions cannot be transcribed from a link — download the file and use the File option.');
+      if (!tracks.length) errors.push('watch page: no caption tracks found');
     }
 
-    const track = TUtils.pickCaptionTrack(tracks, language);
-    setTranscribeProgress(40, 'Downloading captions (' + (track.languageCode || 'unknown language') + (track.kind === 'asr' ? ', auto-generated' : '') + ')…');
-    let segments = [];
-    try {
-      const txt = await httpGetText(TUtils.buildTimedtextUrl(track.baseUrl, 'json3'));
-      if (txt && txt.trim().charAt(0) === '{') segments = TUtils.parseJson3Captions(JSON.parse(txt));
-    } catch (e) { segments = []; }
-    if (!segments.length) {
+    if (tracks.length) {
+      const track = TUtils.pickCaptionTrack(tracks, language);
+      setTranscribeProgress(40, 'Downloading captions (' + (track.languageCode || 'unknown language') + (track.kind === 'asr' ? ', auto-generated' : '') + ')…');
+      let segments = [];
       try {
-        const xml = await httpGetText(TUtils.buildTimedtextUrl(track.baseUrl, 'srv3'));
-        if (xml && xml.indexOf('<p') >= 0) segments = TUtils.parseSrv3Captions(xml);
-      } catch (e) { segments = []; }
+        const txt = await httpGetText(TUtils.buildTimedtextUrl(track.baseUrl, 'json3'));
+        if (txt && txt.trim().charAt(0) === '{') segments = TUtils.parseJson3Captions(JSON.parse(txt));
+      } catch (e) { errors.push('caption download: ' + (e.message || e)); }
+      if (!segments.length) {
+        try {
+          const xml = await httpGetText(TUtils.buildTimedtextUrl(track.baseUrl, 'srv3'));
+          if (xml && xml.indexOf('<p') >= 0) segments = TUtils.parseSrv3Captions(xml);
+        } catch (e) { errors.push('caption download (srv3): ' + (e.message || e)); }
+      }
+      segments = TUtils.finalizeSegments(segments);
+      if (segments.length) {
+        setTranscribeProgress(85, 'Got ' + segments.length + ' caption segments…');
+        return {
+          segments: segments,
+          language: track.languageCode || language || '',
+          engine: 'YouTube captions' + (track.kind === 'asr' ? ' (auto-generated)' : ''),
+          source_label: 'YouTube link · ' + videoId,
+          title: title || videoId,
+          duration: segments[segments.length - 1].end
+        };
+      }
+      errors.push('caption track returned no segments');
     }
-    segments = TUtils.finalizeSegments(segments);
-    if (!segments.length) {
-      throw new Error('The caption download returned no data for that video (YouTube may be blocking it). Try again, or download the file and use the File option.');
+
+    // No usable captions: download the audio track and transcribe it on-device.
+    const audioFmt = playerData ? TUtils.extractAudioFormat(playerData) : null;
+    if (audioFmt) {
+      try {
+        setTranscribeProgress(25, 'No captions — downloading the audio track…');
+        const bytes = await downloadAudioBytes(audioFmt);
+        setTranscribeProgress(55, 'Decoding audio…');
+        const audio = await decodeTo16kMonoFromBytes(bytes.buffer.slice(0));
+        const result = await transcribeFloatAudio(audio, language, 'YouTube link (audio) · ' + videoId, title || videoId);
+        return result;
+      } catch (e) {
+        errors.push('audio fallback: ' + (e.message || e));
+      }
+    } else {
+      errors.push('audio fallback: no downloadable audio format in player response');
     }
-    setTranscribeProgress(85, 'Got ' + segments.length + ' caption segments…');
-    return {
-      segments: segments,
-      language: track.languageCode || language || '',
-      engine: 'YouTube captions' + (track.kind === 'asr' ? ' (auto-generated)' : ''),
-      source_label: 'YouTube link · ' + videoId,
-      title: title || videoId,
-      duration: segments[segments.length - 1].end
-    };
+
+    const detail = errors.slice(0, 4).join(' | ');
+    throw new Error('Could not transcribe that YouTube link. ' + detail + ' If this keeps happening, download the video file and use the File option.');
   }
 
   function loadTranscriber() {
     if (!transcriberPromise) {
       transcriberPromise = (async () => {
-        const mod = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.web.min.js');
+        const mod = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js');
         const env = mod.env;
         if (env) {
           env.allowLocalModels = false;
@@ -1506,10 +1583,9 @@ import * as TUtils from './transcribe-utils.js';
     }
   }
 
-  async function decodeTo16kMono(file) {
+  async function decodeTo16kMonoFromBytes(buf) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) throw new Error('This WebView cannot decode audio files. Please update Android System WebView and try again.');
-    const buf = await file.arrayBuffer();
     const ctx = new Ctx();
     let decoded;
     try {
@@ -1536,7 +1612,11 @@ import * as TUtils from './transcribe-utils.js';
 
   async function transcribeAudioFile(file, language) {
     setTranscribeProgress(12, 'Loading audio…');
-    const audio = await decodeTo16kMono(file);
+    const audio = await decodeTo16kMonoFromBytes(await file.arrayBuffer());
+    return transcribeFloatAudio(audio, language, 'File · ' + file.name, file.name);
+  }
+
+  async function transcribeFloatAudio(audio, language, sourceLabel, title) {
     if (!audio.length) throw new Error('No audio could be decoded from that file.');
     const totalSec = audio.length / 16000;
     if (totalSec < 0.2) throw new Error('That file is too short to contain speech.');
@@ -1581,15 +1661,102 @@ import * as TUtils from './transcribe-utils.js';
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     const cleaned = TUtils.finalizeSegments(segments);
-    if (!cleaned.length) throw new Error('No speech could be recognised in that file.');
+    if (!cleaned.length) throw new Error('No speech could be recognised in that audio.');
     return {
       segments: cleaned,
       language: language || 'auto',
       engine: 'Whisper tiny (on-device)',
-      source_label: 'File · ' + file.name,
-      title: file.name,
+      source_label: sourceLabel,
+      title: title,
       duration: totalSec
     };
+  }
+
+  function bytesFromBase64(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function normalizeArrayBuffer(data) {
+    if (!data) return null;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (typeof data === 'string') {
+      try { return bytesFromBase64(data); } catch (e) { return null; }
+    }
+    return null;
+  }
+
+  // googlevideo URLs reject plain GETs (403) but serve Range requests (206),
+  // so audio is downloaded in chunks with an explicit Range header.
+  async function httpGetRangeBytes(url, start, end) {
+    const range = 'bytes=' + start + '-' + end;
+    try {
+      const core = await import('@capacitor/core');
+      if (core.CapacitorHttp && core.CapacitorHttp.request) {
+        const r = await core.CapacitorHttp.request({
+          url: url, method: 'GET', responseType: 'arraybuffer',
+          headers: { Range: range }
+        });
+        if (r.status >= 200 && r.status < 300) {
+          const bytes = normalizeArrayBuffer(r.data);
+          if (bytes) return bytes;
+        }
+        throw new Error('HTTP ' + r.status);
+      }
+    } catch (e) {
+      if (isNative && e && /HTTP /.test(e.message || '')) throw e;
+    }
+    const resp = await fetch(url, { headers: { Range: range } });
+    if (!resp.ok && resp.status !== 206) throw new Error('HTTP ' + resp.status);
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+
+  async function downloadAudioBytes(fmt) {
+    const total = fmt.contentLength || 0;
+    const CHUNK = 4 * 1024 * 1024;
+    const parts = [];
+    let downloaded = 0;
+    if (total > 0) {
+      for (let start = 0; start < total; start += CHUNK) {
+        const end = Math.min(total - 1, start + CHUNK - 1);
+        const part = await httpGetRangeBytes(fmt.url, start, end);
+        if (!part.length) throw new Error('Audio download stopped unexpectedly (empty chunk).');
+        parts.push(part);
+        downloaded += part.length;
+        setTranscribeProgress(
+          30 + Math.round(25 * (downloaded / total)),
+          'Downloading audio… ' + formatBytes(downloaded) + ' of ' + formatBytes(total)
+        );
+      }
+    } else {
+      const part = await httpGetRangeBytes(fmt.url, 0, 0);
+      // Unknown length: fall back to a single range-less fetch via CapacitorHttp/fetch.
+      if (part.length < 65536) {
+        const resp = await fetch(fmt.url);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return new Uint8Array(await resp.arrayBuffer());
+      }
+      parts.push(part);
+    }
+    const out = new Uint8Array(downloaded || parts.reduce((n, p) => n + p.length, 0));
+    let off = 0;
+    parts.forEach((p) => { out.set(p, off); off += p.length; });
+    return out;
+  }
+
+  async function httpPostPlayerSimple(req) {
+    // Browser-friendly variant: text/plain content type + no custom headers
+    // avoids a CORS preflight (fallback path; native CapacitorHttp is primary).
+    const resp = await fetch(req.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+      body: JSON.stringify(req.body)
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return resp.json();
   }
 
   async function startTranscription(kind, value) {
