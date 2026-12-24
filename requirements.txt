@@ -2,3 +2,8 @@ PyQt5>=5.15
 PyQtWebEngine>=5.15
 requests>=2.31
 Pillow>=10.0
+# Transcribe: local Whisper engine for files/direct links (YouTube captions need nothing extra)
+faster-whisper>=1.0.3
+# Optional fallbacks used automatically when present
+yt-dlp>=2024.0
+SpeechRecognition>=3.10

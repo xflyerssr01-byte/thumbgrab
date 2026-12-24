@@ -1,3 +1,9 @@
+// Auto-provision a JDK 21 toolchain for the build (the machine's default
+// Java 25 does not match the toolchain spec exactly).
+plugins {
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '0.8.0'
+}
+
 include ':app'
 include ':capacitor-cordova-android-plugins'
 project(':capacitor-cordova-android-plugins').projectDir = new File('./capacitor-cordova-android-plugins/')

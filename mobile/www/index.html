@@ -29,6 +29,7 @@
       <div class="app-tabs" role="tablist" aria-label="App sections">
         <button class="app-tab active" id="tabThumbnailBtn" type="button" role="tab" aria-selected="true">Thumbnail</button>
         <button class="app-tab" id="tabPickerBtn" type="button" role="tab" aria-selected="false">Comment Picker</button>
+        <button class="app-tab" id="tabTranscribeBtn" type="button" role="tab" aria-selected="false">Transcribe</button>
       </div>
 
       <div class="view-stack" id="thumbnailView">
@@ -204,6 +205,85 @@
         </button>
 
         <p class="picker-status" id="pickerStatus" aria-live="polite">Paste a video or community post link to fetch its comments.</p>
+
+        <button id="openTranscribeBtn" class="transcribe-open-btn" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg>
+          <span>Transcribe my video</span>
+        </button>
+      </section>
+
+      <section class="transcribe-card" id="transcribeView" hidden aria-label="Transcription">
+        <div class="picker-head">
+          <h2 class="picker-title">Transcribe</h2>
+          <p class="picker-sub">Choose a video or audio file, or paste a YouTube link. Files are transcribed on your phone with Whisper (first use downloads the ~40 MB model once); YouTube links use the video's captions when available.</p>
+        </div>
+
+        <div class="picker-mode" role="group" aria-label="Transcription source">
+          <button class="picker-mode-btn transcribe-mode-btn active" type="button" data-tmode="file">File</button>
+          <button class="picker-mode-btn transcribe-mode-btn" type="button" data-tmode="link">Link</button>
+        </div>
+
+        <div id="transcribeFilePanel">
+          <button id="transcribeDropzone" class="transcribe-dropzone" type="button">
+            <span class="transcribe-dropzone-title" id="transcribeDropzoneTitle">Choose a video or audio file</span>
+            <span class="transcribe-dropzone-sub" id="transcribeDropzoneSub">MP4, WebM, MP3, WAV, M4A, OGG and more</span>
+          </button>
+          <input id="transcribeFileInput" type="file" accept="video/*,audio/*,.mkv,.mov,.avi,.webm,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus" hidden />
+        </div>
+
+        <div id="transcribeLinkPanel" hidden>
+          <div class="picker-link-row">
+            <input id="transcribeUrlInput" class="picker-input" type="text" placeholder="Paste a YouTube link…" spellcheck="false" autocomplete="off" aria-label="YouTube link to transcribe" />
+            <button id="transcribePasteBtn" class="picker-icon-btn" type="button" title="Paste link" aria-label="Paste link">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+            </button>
+          </div>
+          <p class="transcribe-link-note">Works with YouTube watch / Shorts / youtu.be links that have captions. For other links, download the file and use the File option.</p>
+        </div>
+
+        <div class="transcribe-opts">
+          <label class="transcribe-opt">Language
+            <select id="transcribeLangSelect" class="transcribe-select">
+              <option value="" selected>Auto-detect</option>
+              <option value="en">English</option>
+              <option value="hi">Hindi</option>
+              <option value="es">Spanish</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="pt">Portuguese</option>
+              <option value="it">Italian</option>
+              <option value="ja">Japanese</option>
+              <option value="ko">Korean</option>
+              <option value="ar">Arabic</option>
+              <option value="ru">Russian</option>
+            </select>
+          </label>
+        </div>
+
+        <button id="transcribeBtn" class="download-btn transcribe-main-btn" type="button" disabled>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg>
+          <span id="transcribeBtnLabel">Transcribe</span>
+        </button>
+
+        <div class="picker-progress" id="transcribeProgressWrap" hidden>
+          <div class="dl-track picker-track" id="transcribeTrack" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="dl-fill" id="transcribeFill"></div>
+          </div>
+          <span class="picker-progress-text" id="transcribeProgressText">Preparing…</span>
+        </div>
+
+        <div id="transcribeResult" hidden>
+          <p class="transcribe-meta" id="transcribeMeta"></p>
+          <div class="transcribe-segments" id="transcribeSegments"></div>
+          <textarea id="transcribeText" class="transcribe-text" readonly aria-label="Transcript text" placeholder="Your transcript will appear here."></textarea>
+          <div class="transcribe-actions">
+            <button id="transcribeCopyBtn" class="picker-ghost-btn" type="button">Copy transcript</button>
+            <button id="transcribeTxtBtn" class="picker-ghost-btn" type="button">Save .txt</button>
+            <button id="transcribeSrtBtn" class="picker-ghost-btn" type="button">Save .srt</button>
+          </div>
+        </div>
+
+        <p class="picker-status" id="transcribeStatus" aria-live="polite">Choose a file or paste a link to get started.</p>
       </section>
     </div>
   </main>

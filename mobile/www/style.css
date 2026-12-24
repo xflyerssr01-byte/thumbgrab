@@ -637,3 +637,92 @@ img, svg { display: block; }
   .picker-input { flex: 1 1 100%; }
   #statusText { max-width: 78vw; }
 }
+
+/* ---------- Transcribe (added below the Comment Picker) ---------- */
+.transcribe-open-btn {
+  margin-top: 14px;
+  display: inline-flex; align-items: center; gap: 7px;
+  height: 30px; padding: 0 14px;
+  border: 1px solid #AECBFA; border-radius: 999px;
+  background: #F0F4FF; color: var(--blue-btn);
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+  transition: background-color var(--ease), border-color var(--ease), transform var(--ease);
+}
+.transcribe-open-btn:hover { background: #E3EDFF; border-color: #8AB4F8; }
+.transcribe-open-btn:active { transform: scale(.98); }
+
+.transcribe-card {
+  width: 100%;
+  background: #fff;
+  border: 1px solid var(--line-soft);
+  border-radius: 19px;
+  padding: 16px;
+  box-shadow: 0 1px 5px rgba(32,33,36,.08), 0 8px 24px rgba(60,64,67,.08);
+  animation: rise 380ms cubic-bezier(.2,.8,.2,1) both;
+}
+.transcribe-card[hidden] { display: none !important; }
+
+.transcribe-dropzone {
+  margin-top: 12px;
+  width: 100%;
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  padding: 22px 16px;
+  border: 1.5px dashed #C7D7F5; border-radius: 16px;
+  background: #FBFCFF; color: var(--ink-2);
+  transition: background-color var(--ease), border-color var(--ease);
+}
+.transcribe-dropzone:hover:not(:disabled) { background: #F0F4FF; border-color: #8AB4F8; }
+.transcribe-dropzone:disabled { color: var(--faint); cursor: default; }
+.transcribe-dropzone-title { font-size: 12.5px; font-weight: 600; color: var(--blue-btn); }
+.transcribe-dropzone-sub { font-size: 10px; color: var(--faint); text-align: center; }
+
+.transcribe-link-note { margin: 7px 2px 0; font-size: 10px; color: var(--faint); }
+
+.transcribe-opts { margin-top: 12px; display: flex; gap: 14px; flex-wrap: wrap; }
+.transcribe-opt {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 11px; font-weight: 500; color: var(--ink-2);
+}
+.transcribe-select {
+  height: 28px; padding: 0 8px;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: #FBFCFF; outline: none;
+  font-size: 11px; color: var(--ink);
+}
+.transcribe-select:focus { border-color: #AECBFA; background: #fff; box-shadow: 0 0 0 3px rgba(66,133,244,.15); }
+.transcribe-select:disabled { color: var(--faint); }
+
+.transcribe-main-btn { margin-top: 14px; width: 100%; justify-content: center; height: 36px; font-size: 12px; }
+
+.transcribe-meta { margin: 14px 2px 0; font-size: 10.5px; font-weight: 500; color: var(--muted); }
+
+.transcribe-segments {
+  margin-top: 9px;
+  max-height: 168px; overflow-y: auto;
+  border: 1px solid var(--line-soft); border-radius: 14px;
+  background: #fff;
+}
+.transcribe-segment {
+  display: flex; gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid #F1F3F4;
+  font-size: 11.5px; line-height: 1.55;
+}
+.transcribe-segment:last-child { border-bottom: none; }
+.transcribe-segment-time {
+  flex-shrink: 0; font-variant-numeric: tabular-nums;
+  font-weight: 700; color: var(--blue-btn); font-size: 10px; padding-top: 2px;
+}
+.transcribe-segment-text { color: var(--ink); overflow-wrap: anywhere; }
+
+.transcribe-text {
+  margin-top: 10px;
+  width: 100%; min-height: 96px; max-height: 240px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft); border-radius: 14px;
+  background: #FBFCFF; outline: none; resize: vertical;
+  font-family: "Roboto", sans-serif; font-size: 11.5px; line-height: 1.6; color: var(--ink);
+}
+.transcribe-text:focus { border-color: #AECBFA; background: #fff; box-shadow: 0 0 0 3px rgba(66,133,244,.15); }
+
+.transcribe-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }

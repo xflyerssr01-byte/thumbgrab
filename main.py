@@ -1,14 +1,42 @@
 import base64
+import html
 import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
+import xml.etree.ElementTree as ET
 from urllib.parse import parse_qs, urlparse
 
 import requests
 from PIL import Image
+
+# Preload faster-whisper's native runtime (ctranslate2) BEFORE importing
+# QtWebEngine: creating a Whisper model after QtWebEngine has loaded crashes
+# the process on Windows (native access violation). Optional dependency:
+# when it is missing, transcription falls back to other engines.
+_FW_PRELOAD_ERROR = ""
+try:
+    import faster_whisper  # noqa: F401
+except Exception as _fw_err:  # noqa: F841
+    _FW_PRELOAD_ERROR = repr(_fw_err)
+
+# Transcription engine lives in transcriber.py (Qt-free) so it can also run
+# stand-alone as the isolated worker process (transcribe_worker.py).
+from transcriber import (  # noqa: E402
+    _WorkerUnavailable,
+    TRANSCRIBE_WORKER_FLAG,
+    _clean_caption_text,
+    _segments_to_srt,
+    _segments_to_text,
+    transcribe_media_path,
+    transcribe_url,
+)
+
 from PyQt5.QtCore import QObject, QUrl, pyqtSignal, pyqtSlot, Qt
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWebChannel import QWebChannel
@@ -591,11 +619,16 @@ class Backend(QObject):
     saveFinished = pyqtSignal(str)  # JSON payload
     pickerProgress = pyqtSignal(str)  # JSON payload {pct, text}
     pickerReady = pyqtSignal(str)  # JSON payload
+    transcribeProgress = pyqtSignal(str)  # JSON payload {pct, text}
+    transcribeReady = pyqtSignal(str)  # JSON payload
+    transcribeFileChosen = pyqtSignal(str)  # JSON payload {ok, cancelled, path, name, size_bytes}
+    transcriptSaveFinished = pyqtSignal(str)  # JSON payload
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._lock = threading.Lock()
         self._current = None  # holds latest fetched thumbnail dict (with bytes)
+        self._transcript = None  # holds latest transcript dict (text/srt/title)
 
     @pyqtSlot(str)
     def fetchThumbnail(self, url: str):
@@ -759,6 +792,234 @@ class Backend(QObject):
                 "total": len(comments),
                 "unique": bool(unique_only),
                 "participants": participants,
+            })
+        )
+
+    # ---------- Transcription (added) ----------
+
+    @pyqtSlot()
+    def pickTranscribeFile(self):
+        """Open the native file picker (runs on the GUI thread via the web channel)."""
+        videos = os.path.join(os.path.expanduser("~"), "Videos")
+        downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+        start_dir = videos if os.path.isdir(videos) else (downloads if os.path.isdir(downloads) else os.path.expanduser("~"))
+        path, _ = QFileDialog.getOpenFileName(
+            None,
+            "Choose a video or audio file to transcribe",
+            start_dir,
+            "Media files (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.mp3 *.wav *.m4a *.flac *.ogg *.aac *.opus *.aiff);;All Files (*)",
+        )
+        if not path:
+            self.transcribeFileChosen.emit(json.dumps({"ok": False, "cancelled": True}))
+            return
+        try:
+            size_bytes = os.path.getsize(path)
+        except OSError:
+            size_bytes = 0
+        self.transcribeFileChosen.emit(
+            json.dumps({
+                "ok": True,
+                "path": path,
+                "name": os.path.basename(path),
+                "size_bytes": size_bytes,
+            })
+        )
+
+    @pyqtSlot(str, str, str)
+    def transcribeFile(self, path: str, language: str, model: str):
+        """Transcribe a chosen local file in a background thread."""
+        thread = threading.Thread(
+            target=self._transcribe_worker,
+            args=("file", path or "", language or "", model or "small"),
+            daemon=True,
+        )
+        thread.start()
+
+    @pyqtSlot(str, str, str)
+    def transcribeUrl(self, url: str, language: str, model: str):
+        """Transcribe from a link (YouTube captions or direct media) in a background thread."""
+        thread = threading.Thread(
+            target=self._transcribe_worker,
+            args=("url", url or "", language or "", model or "small"),
+            daemon=True,
+        )
+        thread.start()
+
+    def _run_transcription_subprocess(self, kind, value, language, model, progress):
+        """Run the transcription in an isolated child process; return its result dict.
+
+        Raises _WorkerUnavailable when the child cannot be started/run (the
+        caller then retries in-process) and ValueError with the worker's own
+        error message when the job itself failed.
+        """
+        tmp_dir = tempfile.mkdtemp(prefix="thumbgrab-transcribe-job-")
+        try:
+            cfg_path = os.path.join(tmp_dir, "job.json")
+            result_path = os.path.join(tmp_dir, "result.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "kind": kind,
+                        "value": value,
+                        "language": language or "",
+                        "model": model or "small",
+                        "result_path": result_path,
+                    },
+                    f,
+                )
+            if getattr(sys, "frozen", False):
+                worker_exe = os.path.join(
+                    os.path.dirname(sys.executable), "ThumbGrabTranscribeWorker.exe"
+                )
+                cmd = [worker_exe, TRANSCRIBE_WORKER_FLAG, cfg_path]
+            else:
+                script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "transcribe_worker.py")
+                cmd = [sys.executable, script, TRANSCRIBE_WORKER_FLAG, cfg_path]
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception as e:
+                raise _WorkerUnavailable(str(e))
+            tail = []
+            try:
+                for line in proc.stdout:
+                    line = (line or "").rstrip("\r\n")
+                    if line.startswith("PROGRESS\t"):
+                        parts = line.split("\t", 2)
+                        if len(parts) == 3:
+                            try:
+                                progress(int(parts[1]), parts[2])
+                            except Exception:
+                                pass
+                    elif line.strip():
+                        tail.append(line)
+                        del tail[:-5]
+                proc.wait()
+            except Exception as e:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                raise _WorkerUnavailable(str(e))
+            if proc.stdout:
+                proc.stdout.close()
+            if not os.path.isfile(result_path):
+                raise _WorkerUnavailable(
+                    f"transcription worker exited ({proc.returncode}) without a result"
+                    + (f": {' '.join(tail)}" if tail else "")
+                )
+            with open(result_path, encoding="utf-8") as f:
+                payload = json.load(f)
+            if not payload.get("ok"):
+                raise ValueError(payload.get("error") or "Transcription failed.")
+            payload.pop("ok", None)
+            return payload
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _transcribe_worker(self, kind, value, language, model):
+        def progress(pct, text):
+            self.transcribeProgress.emit(json.dumps({"pct": int(pct), "text": text}))
+
+        try:
+            try:
+                progress(5, "Preparing your file…" if kind == "file" else "Preparing your link…")
+                result = self._run_transcription_subprocess(kind, value, language, model, progress)
+            except _WorkerUnavailable:
+                # Child process unavailable — fall back to running it here.
+                if kind == "file":
+                    result = transcribe_media_path(value, language, model, progress)
+                    result.setdefault("source_label", f"File · {os.path.basename(value)}")
+                else:
+                    result = transcribe_url(value, language, model, progress)
+        except Exception as e:
+            with self._lock:
+                self._transcript = None
+            self.transcribeReady.emit(json.dumps({"ok": False, "error": str(e)}))
+            return
+
+        segments = result.get("segments") or []
+        clean_segments = [
+            {
+                "start": float(s.get("start", 0)),
+                "end": float(s.get("end", 0)),
+                "text": _clean_caption_text(s.get("text", "")),
+            }
+            for s in segments
+            if _clean_caption_text(s.get("text", ""))
+        ]
+        text = _segments_to_text(clean_segments)
+        srt = _segments_to_srt(clean_segments)
+        if not text:
+            with self._lock:
+                self._transcript = None
+            self.transcribeReady.emit(
+                json.dumps({"ok": False, "error": "No speech could be recognised in that media."})
+            )
+            return
+
+        title = result.get("title") or "transcript"
+        source_label = result.get("source_label") or ""
+        with self._lock:
+            self._transcript = {"text": text, "srt": srt, "title": title, "source_label": source_label}
+
+        progress(100, "Done.")
+        self.transcribeReady.emit(
+            json.dumps({
+                "ok": True,
+                "text": text,
+                "srt": srt,
+                "segments": clean_segments,
+                "language": result.get("language") or (language or ""),
+                "engine": result.get("engine") or "",
+                "duration": result.get("duration") or (clean_segments[-1]["end"] if clean_segments else 0),
+                "title": title,
+                "source_label": source_label,
+            })
+        )
+
+    @pyqtSlot(str)
+    def saveTranscript(self, kind: str):
+        """Save the latest transcript as .txt or .srt (GUI-thread slot)."""
+        kind = (kind or "txt").lower()
+        if kind not in ("txt", "srt"):
+            kind = "txt"
+        with self._lock:
+            transcript = dict(self._transcript) if self._transcript else None
+        if not transcript:
+            self.transcriptSaveFinished.emit(json.dumps({"ok": False, "error": "No transcript to save yet."}))
+            return
+
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", os.path.splitext(os.path.basename(transcript.get("title") or "transcript"))[0]).strip("-")
+        default_name = f"{stem or 'transcript'}.{'txt' if kind == 'txt' else 'srt'}"
+        downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+        start_dir = downloads if os.path.isdir(downloads) else os.path.expanduser("~")
+        start_path = os.path.join(start_dir, default_name)
+        flt = "Text file (*.txt)" if kind == "txt" else "Subtitles (*.srt)"
+        path, _ = QFileDialog.getSaveFileName(None, f"Save transcript as {kind.upper()}", start_path, flt + ";;All Files (*.*)")
+        if not path:
+            self.transcriptSaveFinished.emit(json.dumps({"ok": False, "cancelled": True}))
+            return
+        content = transcript["text"] if kind == "txt" else transcript["srt"]
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+        except Exception as e:
+            self.transcriptSaveFinished.emit(json.dumps({"ok": False, "error": str(e)}))
+            return
+        self.transcriptSaveFinished.emit(
+            json.dumps({
+                "ok": True,
+                "path": path,
+                "format": kind.upper(),
+                "size_bytes": len(content.encode("utf-8")),
             })
         )
 

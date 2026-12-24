@@ -2,6 +2,8 @@
 // Thumbnails are fetched directly from YouTube's CDN in the browser and
 // converted with Canvas (PNG/JPG) or gifenc (GIF). Downloads use a normal
 // anchor in a browser, and the Capacitor Filesystem plugin inside the app.
+import * as TUtils from './transcribe-utils.js';
+
 (() => {
   // ---------- DOM ----------
   const urlInput = document.getElementById('urlInput');
@@ -59,6 +61,35 @@
   const pickerStatus = document.getElementById('pickerStatus');
   const pickerModeBtns = document.querySelectorAll('.picker-mode-btn');
 
+  // Transcribe DOM (added below the Comment Picker)
+  const tabTranscribeBtn = document.getElementById('tabTranscribeBtn');
+  const transcribeView = document.getElementById('transcribeView');
+  const openTranscribeBtn = document.getElementById('openTranscribeBtn');
+  const transcribeModeBtns = document.querySelectorAll('.transcribe-mode-btn');
+  const transcribeFilePanel = document.getElementById('transcribeFilePanel');
+  const transcribeLinkPanel = document.getElementById('transcribeLinkPanel');
+  const transcribeDropzone = document.getElementById('transcribeDropzone');
+  const transcribeDropzoneTitle = document.getElementById('transcribeDropzoneTitle');
+  const transcribeDropzoneSub = document.getElementById('transcribeDropzoneSub');
+  const transcribeFileInput = document.getElementById('transcribeFileInput');
+  const transcribeUrlInput = document.getElementById('transcribeUrlInput');
+  const transcribePasteBtn = document.getElementById('transcribePasteBtn');
+  const transcribeLangSelect = document.getElementById('transcribeLangSelect');
+  const transcribeBtn = document.getElementById('transcribeBtn');
+  const transcribeBtnLabel = document.getElementById('transcribeBtnLabel');
+  const transcribeProgressWrap = document.getElementById('transcribeProgressWrap');
+  const transcribeTrack = document.getElementById('transcribeTrack');
+  const transcribeFill = document.getElementById('transcribeFill');
+  const transcribeProgressText = document.getElementById('transcribeProgressText');
+  const transcribeResult = document.getElementById('transcribeResult');
+  const transcribeMeta = document.getElementById('transcribeMeta');
+  const transcribeSegments = document.getElementById('transcribeSegments');
+  const transcribeText = document.getElementById('transcribeText');
+  const transcribeCopyBtn = document.getElementById('transcribeCopyBtn');
+  const transcribeTxtBtn = document.getElementById('transcribeTxtBtn');
+  const transcribeSrtBtn = document.getElementById('transcribeSrtBtn');
+  const transcribeStatus = document.getElementById('transcribeStatus');
+
   const CANDIDATES = ['maxresdefault', 'sddefault', 'hqdefault', 'mqdefault', 'default'];
 
   // ---------- State ----------
@@ -74,6 +105,11 @@
   let pickerBusy = false;
   let pickerParticipants = []; // [{key, name, count, sampleText, sampleTime}]
   let pickerCommentCount = 0;  // total comments fetched in the last run
+  let transcribeMode = 'file';
+  let transcribeBusy = false;
+  let transcribeFileObj = null;
+  let lastTranscript = null;
+  let transcriberPromise = null;
 
   const isNative = !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
 
@@ -556,6 +592,32 @@
       }
     });
   }
+
+  // Transcribe wiring (added — leaving thumbnail/picker handlers above untouched)
+  if (tabTranscribeBtn) tabTranscribeBtn.addEventListener('click', () => showTranscribeView(false));
+  if (openTranscribeBtn) openTranscribeBtn.addEventListener('click', () => showTranscribeView(true));
+  if (tabThumbnailBtn) tabThumbnailBtn.addEventListener('click', hideTranscribeView);
+  if (tabPickerBtn) tabPickerBtn.addEventListener('click', hideTranscribeView);
+  transcribeModeBtns.forEach((btn) => {
+    btn.addEventListener('click', () => setTranscribeMode(btn.dataset.tmode));
+  });
+  if (transcribeDropzone) transcribeDropzone.addEventListener('click', requestTranscribeFile);
+  if (transcribeFileInput) transcribeFileInput.addEventListener('change', handleTranscribeFileInput);
+  if (transcribePasteBtn) transcribePasteBtn.addEventListener('click', handleTranscribePaste);
+  if (transcribeBtn) transcribeBtn.addEventListener('click', handleTranscribeButton);
+  if (transcribeCopyBtn) transcribeCopyBtn.addEventListener('click', handleTranscribeCopy);
+  if (transcribeTxtBtn) transcribeTxtBtn.addEventListener('click', () => handleTranscriptDownload('txt'));
+  if (transcribeSrtBtn) transcribeSrtBtn.addEventListener('click', () => handleTranscriptDownload('srt'));
+  if (transcribeUrlInput) {
+    transcribeUrlInput.addEventListener('input', refreshTranscribeBtn);
+    transcribeUrlInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handleTranscribeButton();
+      }
+    });
+  }
+  setTranscribeMode('file');
 
   urlInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -1211,7 +1273,454 @@
     }
   }
 
+  // ---------- Transcribe (added below the Comment Picker) ----------
+  const TRANSCRIBE_MODEL = 'Xenova/whisper-tiny';
+  const TRANSCRIBE_MAX_FILE_BYTES = 150 * 1024 * 1024;
+
+  function setTranscribeStatus(message, state) {
+    if (!transcribeStatus) return;
+    transcribeStatus.textContent = message;
+    transcribeStatus.className = 'picker-status ' + (state || '');
+  }
+
+  function setTranscribeMode(mode) {
+    transcribeMode = mode;
+    transcribeModeBtns.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tmode === mode);
+    });
+    if (transcribeFilePanel) transcribeFilePanel.hidden = mode !== 'file';
+    if (transcribeLinkPanel) transcribeLinkPanel.hidden = mode !== 'link';
+    refreshTranscribeBtn();
+    if (mode === 'link' && transcribeUrlInput) transcribeUrlInput.focus();
+  }
+
+  function showTranscribeView(autoAsk) {
+    if (thumbnailView) thumbnailView.hidden = true;
+    if (pickerView) pickerView.hidden = true;
+    if (transcribeView) transcribeView.hidden = false;
+    if (tabThumbnailBtn) {
+      tabThumbnailBtn.classList.remove('active');
+      tabThumbnailBtn.setAttribute('aria-selected', 'false');
+    }
+    if (tabPickerBtn) {
+      tabPickerBtn.classList.remove('active');
+      tabPickerBtn.setAttribute('aria-selected', 'false');
+    }
+    if (tabTranscribeBtn) {
+      tabTranscribeBtn.classList.add('active');
+      tabTranscribeBtn.setAttribute('aria-selected', 'true');
+    }
+    setTranscribeMode(transcribeMode || 'file');
+    // "Transcribe my video" below the picker: immediately ask for the file.
+    if (autoAsk) setTimeout(requestTranscribeFile, 350);
+  }
+
+  function hideTranscribeView() {
+    if (transcribeView) transcribeView.hidden = true;
+    if (tabTranscribeBtn) {
+      tabTranscribeBtn.classList.remove('active');
+      tabTranscribeBtn.setAttribute('aria-selected', 'false');
+    }
+  }
+
+  function refreshTranscribeBtn() {
+    if (!transcribeBtn) return;
+    if (transcribeBusy) {
+      transcribeBtn.disabled = true;
+      return;
+    }
+    if (transcribeMode === 'link') {
+      transcribeBtn.disabled = !(transcribeUrlInput && transcribeUrlInput.value.trim());
+    } else {
+      transcribeBtn.disabled = false;
+    }
+  }
+
+  function setTranscribeBusy(isBusy) {
+    transcribeBusy = isBusy;
+    if (transcribeBtnLabel) transcribeBtnLabel.textContent = isBusy ? 'Transcribing…' : 'Transcribe';
+    if (transcribeUrlInput) transcribeUrlInput.disabled = isBusy;
+    if (transcribePasteBtn) transcribePasteBtn.disabled = isBusy;
+    if (transcribeDropzone) transcribeDropzone.disabled = isBusy;
+    if (transcribeLangSelect) transcribeLangSelect.disabled = isBusy;
+    transcribeModeBtns.forEach((btn) => { btn.disabled = isBusy; });
+    refreshTranscribeBtn();
+  }
+
+  function setTranscribeProgress(pct, text) {
+    const p = Math.max(0, Math.min(100, Math.round(pct)));
+    if (transcribeProgressWrap) transcribeProgressWrap.hidden = false;
+    if (transcribeFill) transcribeFill.style.width = p + '%';
+    if (transcribeTrack) transcribeTrack.setAttribute('aria-valuenow', String(p));
+    if (text && transcribeProgressText) transcribeProgressText.textContent = text;
+  }
+
+  function requestTranscribeFile() {
+    if (transcribeBusy) return;
+    setTranscribeMode(transcribeMode || 'file');
+    if (transcribeFileInput) transcribeFileInput.click();
+  }
+
+  function handleTranscribeFileInput() {
+    const f = transcribeFileInput && transcribeFileInput.files && transcribeFileInput.files[0];
+    if (!f) return;
+    if (f.size > TRANSCRIBE_MAX_FILE_BYTES) {
+      setTranscribeStatus('That file is over 150 MB — please trim it to a shorter clip first (on-device transcription needs the whole file in memory).', 'error');
+      return;
+    }
+    transcribeFileObj = f;
+    if (transcribeDropzoneTitle) transcribeDropzoneTitle.textContent = f.name;
+    if (transcribeDropzoneSub) {
+      transcribeDropzoneSub.textContent = formatBytes(f.size) + ' · tap to choose a different file';
+    }
+    // Uploaded a file → transcribe it right away.
+    startTranscription('file', f);
+  }
+
+  function handleTranscribeButton() {
+    if (transcribeBusy) return;
+    if (transcribeMode === 'link') {
+      const url = transcribeUrlInput ? transcribeUrlInput.value.trim() : '';
+      if (!url) {
+        setTranscribeStatus('Paste a YouTube link first.', 'error');
+        if (transcribeUrlInput) transcribeUrlInput.focus();
+        return;
+      }
+      startTranscription('url', url);
+    } else if (transcribeFileObj) {
+      startTranscription('file', transcribeFileObj);
+    } else {
+      requestTranscribeFile();
+    }
+  }
+
+  async function httpPostPlayerVR(req) {
+    try {
+      const core = await import('@capacitor/core');
+      if (core.CapacitorHttp && core.CapacitorHttp.request) {
+        const r = await core.CapacitorHttp.request({
+          url: req.url, method: 'POST', data: req.body, responseType: 'json', headers: req.headers
+        });
+        if (r.status >= 200 && r.status < 300) return typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+        throw new Error('HTTP ' + r.status);
+      }
+    } catch (e) {
+      if (isNative && e && /HTTP /.test(e.message || '')) throw e;
+    }
+    const resp = await fetch(req.url, {
+      method: 'POST', headers: req.headers, body: JSON.stringify(req.body)
+    });
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return resp.json();
+  }
+
+  async function transcribeYoutubeLink(url, language) {
+    const videoId = TUtils.extractVideoId(url);
+    if (!videoId) {
+      throw new Error('Only YouTube links work here. For other videos, download the file and use the File option.');
+    }
+    setTranscribeProgress(15, 'Looking for captions for this video…');
+    let visitorData = '';
+    let apiKey = FALLBACK_INNERTUBE_KEY;
+    let pageHtml = '';
+    let title = '';
+    try {
+      pageHtml = await httpGetText('https://www.youtube.com/watch?v=' + videoId);
+      const vm = pageHtml.match(/"visitorData"\s*:\s*"([^"]+)"/);
+      if (vm) visitorData = vm[1];
+      const km = pageHtml.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/);
+      if (km) apiKey = km[1];
+    } catch (e) { /* visitorData / api key are optional niceties */ }
+
+    let tracks = [];
+    try {
+      const req = TUtils.buildAndroidVrPlayerRequest(videoId, visitorData, apiKey);
+      const data = await httpPostPlayerVR(req);
+      tracks = TUtils.extractPlayerCaptionTracks(data);
+      title = (data && data.videoDetails && data.videoDetails.title) || '';
+    } catch (e) {
+      tracks = [];
+    }
+    if (!tracks.length && pageHtml) {
+      const ex = TUtils.extractCaptionTracksFromHtml(pageHtml);
+      tracks = ex.tracks;
+      if (!title) title = ex.title;
+    }
+    if (!tracks.length) {
+      throw new Error('No captions are available for that video. Videos without captions cannot be transcribed from a link — download the file and use the File option.');
+    }
+
+    const track = TUtils.pickCaptionTrack(tracks, language);
+    setTranscribeProgress(40, 'Downloading captions (' + (track.languageCode || 'unknown language') + (track.kind === 'asr' ? ', auto-generated' : '') + ')…');
+    let segments = [];
+    try {
+      const txt = await httpGetText(TUtils.buildTimedtextUrl(track.baseUrl, 'json3'));
+      if (txt && txt.trim().charAt(0) === '{') segments = TUtils.parseJson3Captions(JSON.parse(txt));
+    } catch (e) { segments = []; }
+    if (!segments.length) {
+      try {
+        const xml = await httpGetText(TUtils.buildTimedtextUrl(track.baseUrl, 'srv3'));
+        if (xml && xml.indexOf('<p') >= 0) segments = TUtils.parseSrv3Captions(xml);
+      } catch (e) { segments = []; }
+    }
+    segments = TUtils.finalizeSegments(segments);
+    if (!segments.length) {
+      throw new Error('The caption download returned no data for that video (YouTube may be blocking it). Try again, or download the file and use the File option.');
+    }
+    setTranscribeProgress(85, 'Got ' + segments.length + ' caption segments…');
+    return {
+      segments: segments,
+      language: track.languageCode || language || '',
+      engine: 'YouTube captions' + (track.kind === 'asr' ? ' (auto-generated)' : ''),
+      source_label: 'YouTube link · ' + videoId,
+      title: title || videoId,
+      duration: segments[segments.length - 1].end
+    };
+  }
+
+  function loadTranscriber() {
+    if (!transcriberPromise) {
+      transcriberPromise = (async () => {
+        const mod = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.web.min.js');
+        const env = mod.env;
+        if (env) {
+          env.allowLocalModels = false;
+          try { env.backends.onnx.wasm.numThreads = 1; } catch (e) { /* older/newer API — defaults are fine */ }
+        }
+        return mod.pipeline('automatic-speech-recognition', TRANSCRIBE_MODEL, { dtype: 'q8' });
+      })();
+      transcriberPromise.catch(() => { transcriberPromise = null; });
+    }
+    return transcriberPromise;
+  }
+
+  async function callWhisper(transcriber, slice, language) {
+    const opts = { return_timestamps: true, chunk_length_s: 30, stride_length_s: 5 };
+    if (language) opts.language = language;
+    try {
+      return await transcriber(slice, opts);
+    } catch (e) {
+      if (!language) throw e;
+      delete opts.language;
+      return await transcriber(slice, opts);
+    }
+  }
+
+  async function decodeTo16kMono(file) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) throw new Error('This WebView cannot decode audio files. Please update Android System WebView and try again.');
+    const buf = await file.arrayBuffer();
+    const ctx = new Ctx();
+    let decoded;
+    try {
+      // resume() can hang indefinitely when the context starts suspended
+      // without a user gesture — never block decoding on it (decodeAudioData
+      // works on a suspended context too).
+      try {
+        await Promise.race([
+          ctx.resume(),
+          new Promise((resolve) => setTimeout(resolve, 1500))
+        ]);
+      } catch (e) { /* already running or no output device — decode anyway */ }
+      decoded = await ctx.decodeAudioData(buf);
+    } catch (e) {
+      try { await ctx.close(); } catch (_) { /* ignore */ }
+      throw new Error("Could not decode that file's audio. Supported: MP4, WebM, MP3, WAV, M4A, OGG. (MKV often cannot be decoded in the browser — convert it to MP4 first.)");
+    }
+    const channels = [];
+    for (let i = 0; i < decoded.numberOfChannels; i++) channels.push(decoded.getChannelData(i));
+    const audio = TUtils.downmixResample(channels, decoded.sampleRate, 16000);
+    try { await ctx.close(); } catch (_) { /* ignore */ }
+    return audio;
+  }
+
+  async function transcribeAudioFile(file, language) {
+    setTranscribeProgress(12, 'Loading audio…');
+    const audio = await decodeTo16kMono(file);
+    if (!audio.length) throw new Error('No audio could be decoded from that file.');
+    const totalSec = audio.length / 16000;
+    if (totalSec < 0.2) throw new Error('That file is too short to contain speech.');
+
+    setTranscribeProgress(18, 'Loading the Whisper model (first time only — downloading ~40 MB)…');
+    let transcriber;
+    try {
+      transcriber = await loadTranscriber();
+    } catch (e) {
+      throw new Error('Could not load the on-device Whisper model (it needs internet for the first download): ' + (e.message || e));
+    }
+
+    const CHUNK_SEC = 30;
+    const segments = [];
+    for (let start = 0; start < totalSec; start += CHUNK_SEC) {
+      const slice = TUtils.sliceAudio(audio, start, Math.min(totalSec, start + CHUNK_SEC), 16000);
+      if (slice.length < 1600) break; // ignore sub-0.1s tail
+      setTranscribeProgress(
+        20 + Math.round(70 * (start / totalSec)),
+        'Transcribing… ' + TUtils.fmtClock(start) + ' of ' + TUtils.fmtClock(totalSec)
+      );
+      const out = await callWhisper(transcriber, slice, language);
+      if (out && Array.isArray(out.chunks) && out.chunks.length) {
+        out.chunks.forEach((ch) => {
+          const text = TUtils.cleanCaptionText(ch.text);
+          if (!text) return;
+          const ts = Array.isArray(ch.timestamp) ? ch.timestamp : [0, CHUNK_SEC];
+          segments.push({
+            start: start + (Number(ts[0]) || 0),
+            end: start + (Number(ts[1]) || CHUNK_SEC),
+            text: text
+          });
+        });
+      } else if (out && out.text && TUtils.cleanCaptionText(out.text)) {
+        segments.push({
+          start: start,
+          end: Math.min(totalSec, start + CHUNK_SEC),
+          text: TUtils.cleanCaptionText(out.text)
+        });
+      }
+      // Let the progress bar repaint between chunks.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    const cleaned = TUtils.finalizeSegments(segments);
+    if (!cleaned.length) throw new Error('No speech could be recognised in that file.');
+    return {
+      segments: cleaned,
+      language: language || 'auto',
+      engine: 'Whisper tiny (on-device)',
+      source_label: 'File · ' + file.name,
+      title: file.name,
+      duration: totalSec
+    };
+  }
+
+  async function startTranscription(kind, value) {
+    if (transcribeBusy) return;
+    const language = transcribeLangSelect ? transcribeLangSelect.value : '';
+    lastTranscript = null;
+    if (transcribeResult) transcribeResult.hidden = true;
+    setTranscribeBusy(true);
+    setTranscribeProgress(5, kind === 'file' ? 'Preparing your file…' : 'Preparing your link…');
+    setTranscribeStatus(kind === 'file' ? 'Transcribing your file…' : 'Transcribing from link…', '');
+    try {
+      const result = kind === 'file'
+        ? await transcribeAudioFile(value, language)
+        : await transcribeYoutubeLink(value, language);
+      setTranscribeProgress(100, 'Done.');
+      renderTranscribeResult(result);
+      setTranscribeStatus('Transcription ready — copy it or save it as .txt / .srt.', 'ok');
+    } catch (err) {
+      setTranscribeStatus(err.message || 'Transcription failed.', 'error');
+    } finally {
+      setTranscribeBusy(false);
+      setTimeout(() => { if (transcribeProgressWrap) transcribeProgressWrap.hidden = true; }, 900);
+    }
+  }
+
+  function renderTranscribeResult(data) {
+    const segments = data.segments || [];
+    lastTranscript = {
+      text: TUtils.segmentsToText(segments),
+      srt: TUtils.segmentsToSrt(segments),
+      title: data.title || 'transcript',
+      source_label: data.source_label || ''
+    };
+    const bits = [];
+    if (data.source_label) bits.push(data.source_label);
+    if (data.engine) bits.push(data.engine);
+    if (data.language) bits.push('Language: ' + data.language);
+    bits.push(segments.length + ' segment' + (segments.length === 1 ? '' : 's'));
+    if (data.duration) bits.push(TUtils.fmtClock(data.duration) + ' long');
+    if (transcribeMeta) transcribeMeta.textContent = bits.join(' · ');
+
+    if (transcribeSegments) {
+      transcribeSegments.innerHTML = '';
+      const shown = segments.slice(0, 300);
+      shown.forEach((seg) => {
+        const row = document.createElement('div');
+        row.className = 'transcribe-segment';
+        const time = document.createElement('span');
+        time.className = 'transcribe-segment-time';
+        time.textContent = TUtils.fmtClock(seg.start);
+        const text = document.createElement('span');
+        text.className = 'transcribe-segment-text';
+        text.textContent = seg.text;
+        row.appendChild(time);
+        row.appendChild(text);
+        transcribeSegments.appendChild(row);
+      });
+      if (segments.length > shown.length) {
+        const more = document.createElement('div');
+        more.className = 'transcribe-segment';
+        more.textContent = '+' + (segments.length - shown.length) + ' more segments in the full transcript below.';
+        transcribeSegments.appendChild(more);
+      }
+    }
+    if (transcribeText) transcribeText.value = lastTranscript.text;
+    if (transcribeResult) transcribeResult.hidden = false;
+  }
+
+  async function handleTranscribePaste() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && transcribeUrlInput) {
+        transcribeUrlInput.value = text.trim();
+        refreshTranscribeBtn();
+        setTranscribeStatus('Link pasted. Press “Transcribe”.', '');
+        transcribeUrlInput.focus();
+      } else {
+        setTranscribeStatus('Clipboard is empty.', 'error');
+      }
+    } catch (e) {
+      if (transcribeUrlInput) transcribeUrlInput.focus();
+      setTranscribeStatus('Could not read clipboard automatically. Press Ctrl+V to paste.', '');
+    }
+  }
+
+  async function handleTranscribeCopy() {
+    const text = (lastTranscript && lastTranscript.text) || (transcribeText ? transcribeText.value : '');
+    if (!text) {
+      setTranscribeStatus('Nothing to copy yet — transcribe something first.', 'error');
+      return;
+    }
+    const ok = await copyToClipboard(text);
+    setTranscribeStatus(ok ? 'Transcript copied to clipboard.' : 'Could not copy the transcript.', ok ? 'ok' : 'error');
+  }
+
+  async function handleTranscriptDownload(kind) {
+    if (!lastTranscript) {
+      setTranscribeStatus('Nothing to save yet — transcribe something first.', 'error');
+      return;
+    }
+    const content = kind === 'srt' ? lastTranscript.srt : lastTranscript.text;
+    const stem = String(lastTranscript.title || 'transcript')
+      .replace(/[^\w-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'transcript';
+    const filename = stem + '.' + kind;
+    try {
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const where = await saveBlob(blob, filename);
+      setTranscribeStatus(
+        'Saved ' + filename + ' (' + formatBytes(blob.size) + ')' +
+        (where === 'documents' ? ' — find it in your Files app (Documents).' : '.'),
+        'ok'
+      );
+    } catch (err) {
+      setTranscribeStatus('Save failed: ' + (err.message || err), 'error');
+    }
+  }
+
   // Exposed for automated checks of the pure parsing helpers.
+  window.ThumbGrabTranscribe = {
+    extractVideoId: TUtils.extractVideoId,
+    parseJson3Captions: TUtils.parseJson3Captions,
+    parseSrv3Captions: TUtils.parseSrv3Captions,
+    pickCaptionTrack: TUtils.pickCaptionTrack,
+    extractCaptionTracksFromHtml: TUtils.extractCaptionTracksFromHtml,
+    extractPlayerCaptionTracks: TUtils.extractPlayerCaptionTracks,
+    segmentsToText: TUtils.segmentsToText,
+    segmentsToSrt: TUtils.segmentsToSrt,
+    downmixResample: TUtils.downmixResample,
+    buildAndroidVrPlayerRequest: TUtils.buildAndroidVrPlayerRequest
+  };
+
   window.ThumbGrabPicker = {
     extractVideoId: extractVideoId,
     extractPostId: extractPostId,
