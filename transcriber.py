@@ -84,8 +84,10 @@ def _picker_session():
 
 # ---------------- Transcription (added — separate from thumbnail/picker) ----------------
 # YouTube links: use the video's own caption tracks (no download, no API key).
-# Files / direct media links: transcribe locally with Whisper when available
-# (faster-whisper preferred, then openai-whisper, then SpeechRecognition).
+# Files / direct media links: ffmpeg extracts 16 kHz mono audio in 10-minute
+# chunks (pipeline integrated from the standalone transcription app); each
+# chunk is transcribed with Groq Whisper when GROQ_API_KEY is set, otherwise
+# locally with faster-whisper (then openai-whisper / SpeechRecognition).
 
 TRANSCRIBE_MEDIA_EXTENSIONS = {
     ".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v",
@@ -402,48 +404,228 @@ def fetch_youtube_captions_ytdlp(url: str, video_id: str, language=None, progres
     }
 
 
+def _groq_api_key() -> str:
+    """Groq API key from the environment (optional; local Whisper needs none)."""
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    if key:
+        return key
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except Exception:
+        pass
+    return os.getenv("GROQ_API_KEY", "").strip()
+
+
 def _get_faster_whisper_model(model_name):
     with _WHISPER_MODEL_LOCK:
         model = _WHISPER_MODEL_CACHE.get(model_name)
         if model is None:
             print("PROGRESS\t16\tImporting the Whisper engine…", flush=True)
             from faster_whisper import WhisperModel
+
             print(f"PROGRESS\t17\tConstructing Whisper model {model_name}…", flush=True)
-            model = WhisperModel(model_name, device="cpu", compute_type="int8")
+            try:
+                model = WhisperModel(model_name, device="auto", compute_type="int8")
+            except Exception:
+                model = WhisperModel(model_name, device="cpu", compute_type="int8")
             print("PROGRESS\t18\tWhisper model ready.", flush=True)
             _WHISPER_MODEL_CACHE[model_name] = model
         return model
 
 
-def _decode_media_to_audio(path, progress_cb=None):
-    """Decode any media file to mono 16 kHz float32 samples with PyAV (faster-whisper's decoder).
+# Whisper pipeline integrated from the standalone transcription app: strip the
+# video, shrink audio to 16 kHz mono and cut it into 10-minute chunks, then
+# transcribe chunk by chunk (Groq cloud when a key is configured, otherwise
+# local faster-whisper) and offset segment timestamps by chunk index.
+CHUNK_SECONDS = 600  # 10 min of 32 kbps mono is about 2.4 MB (free limit: 25 MB)
 
-    Decoding here — instead of letting faster-whisper decode a file path itself —
-    avoids a native crash seen on Windows when its decoder runs on a worker
-    thread alongside the loaded Qt libraries.
-    """
+
+def _split_audio_ffmpeg(path, folder, progress_cb=None):
+    """ffmpeg: extract 16 kHz mono audio and cut it into CHUNK_SECONDS MP3 chunks."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is not available for audio extraction")
+    if progress_cb:
+        progress_cb(12, "Extracting the audio…")
+    cmd = [
+        ffmpeg, "-y", "-loglevel", "error", "-i", str(path),
+        "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
+        "-f", "segment", "-segment_time", str(CHUNK_SECONDS),
+        os.path.join(folder, "chunk%04d.mp3"),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    chunks = sorted(
+        os.path.join(folder, name)
+        for name in os.listdir(folder)
+        if name.startswith("chunk") and name.endswith(".mp3")
+    )
+    if result.returncode != 0 or not chunks:
+        raise RuntimeError("Could not read audio from this file (no usable audio stream was found).")
+    return chunks
+
+
+def _groq_transcribe_chunk(chunk_path, api_key, language):
+    """One Groq transcription request with the app's 429 retry handling."""
+    import time
+
+    data = {"model": "whisper-large-v3-turbo", "response_format": "verbose_json"}
+    if language:
+        data["language"] = language
+    for _ in range(5):
+        with open(chunk_path, "rb") as f:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                files={"file": (os.path.basename(chunk_path), f, "audio/mpeg")},
+                data=data,
+                timeout=300,
+            )
+        if r.status_code == 429:
+            wait = float(r.headers.get("retry-after", 30) or 30)
+            if wait > 120:
+                raise RuntimeError(f"Groq free limit reached. Try again in {int(wait / 60)} minutes.")
+            time.sleep(wait)
+            continue
+        if not r.ok:
+            raise RuntimeError(f"Groq error {r.status_code}: {r.text[:200]}")
+        payload = r.json()
+        return payload.get("segments") or [], payload.get("language") or ""
+    raise RuntimeError("Groq is busy. Try again in a few minutes.")
+
+
+def _transcribe_groq(path, language, progress_cb):
+    """Cloud path (only used when GROQ_API_KEY is set): Groq Whisper per chunk."""
+    api_key = _groq_api_key()
+    if not api_key:
+        raise RuntimeError("GROQ_API_KEY is not set")
+    lang = (language or "").strip().lower() or None
+    tmp_dir = tempfile.mkdtemp(prefix="thumbgrab-transcribe-")
+    try:
+        chunks = _split_audio_ffmpeg(path, tmp_dir, progress_cb)
+        segments = []
+        detected = lang or ""
+        for i, chunk in enumerate(chunks):
+            if progress_cb:
+                progress_cb(
+                    15 + int(75 * i / len(chunks)),
+                    f"Transcribing with Groq… {_fmt_display_ts(i * CHUNK_SECONDS)}",
+                )
+            raw_segments, chunk_lang = _groq_transcribe_chunk(chunk, api_key, lang)
+            if not detected and chunk_lang:
+                detected = chunk_lang
+            offset = i * CHUNK_SECONDS
+            for s in raw_segments:
+                text = _clean_caption_text(s.get("text", ""))
+                if not text:
+                    continue
+                segments.append({
+                    "start": float(s.get("start", 0)) + offset,
+                    "end": float(s.get("end", 0)) + offset,
+                    "text": text,
+                })
+        duration = segments[-1]["end"] if segments else len(chunks) * CHUNK_SECONDS
+        return segments, detected, duration
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _transcribe_faster_whisper_ffmpeg(path, model, lang, progress_cb):
+    """Local path with ffmpeg chunks (the standalone app's pipeline)."""
+    tmp_dir = tempfile.mkdtemp(prefix="thumbgrab-transcribe-")
+    try:
+        chunks = _split_audio_ffmpeg(path, tmp_dir, progress_cb)
+        segments = []
+        detected = lang or ""
+        total_duration = 0.0
+        for i, chunk in enumerate(chunks):
+            if progress_cb:
+                progress_cb(
+                    15 + int(70 * i / len(chunks)),
+                    f"Transcribing… {_fmt_display_ts(i * CHUNK_SECONDS)}",
+                )
+            seg_iter, info = model.transcribe(chunk, vad_filter=True, beam_size=1, language=lang)
+            if not detected:
+                detected = getattr(info, "language", None) or ""
+            chunk_duration = float(getattr(info, "duration", 0) or 0)
+            offset = i * CHUNK_SECONDS
+            for seg in seg_iter:
+                text = _clean_caption_text(getattr(seg, "text", ""))
+                if not text:
+                    continue
+                end = float(seg.end) + offset
+                segments.append({"start": float(seg.start) + offset, "end": end, "text": text})
+                if progress_cb:
+                    within = float(seg.end) / max(1.0, chunk_duration or CHUNK_SECONDS)
+                    pct = 15 + int(75 * min(1.0, (i + within) / len(chunks)))
+                    progress_cb(pct, f"Transcribing… {_fmt_display_ts(end)}")
+            total_duration = offset + (chunk_duration or CHUNK_SECONDS)
+        return segments, detected, total_duration
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _transcribe_faster_whisper_pyav(path, model, lang, progress_cb):
+    """Local path without ffmpeg: PyAV decodes, 10-minute float slices are
+    transcribed as they fill (bounded memory, same chunk offsets)."""
     import av
     import numpy as np
 
     if progress_cb:
         progress_cb(12, "Extracting the audio…")
     container = av.open(path)
+    segments = []
+    state = {"detected": lang or "", "buf": [], "buf_len": 0, "offset_sec": 0.0, "total": 0}
+
+    def flush_buffer():
+        if state["buf_len"] <= 0:
+            return
+        audio = np.concatenate(state["buf"]) if len(state["buf"]) > 1 else state["buf"][0]
+        seg_iter, info = model.transcribe(audio, vad_filter=True, beam_size=1, language=lang)
+        if not state["detected"]:
+            state["detected"] = getattr(info, "language", None) or ""
+        offset = state["offset_sec"]
+        for seg in seg_iter:
+            text = _clean_caption_text(getattr(seg, "text", ""))
+            if not text:
+                continue
+            end = float(seg.end) + offset
+            segments.append({"start": float(seg.start) + offset, "end": end, "text": text})
+            if progress_cb:
+                progress_cb(40, f"Transcribing… {_fmt_display_ts(end)}")
+        state["offset_sec"] += state["buf_len"] / 16000.0
+        state["buf"] = []
+        state["buf_len"] = 0
+
     try:
         if not container.streams.audio:
             raise ValueError("no audio stream was found in that file")
         stream = container.streams.audio[0]
         resampler = av.AudioResampler(format="fltp", layout="mono", rate=16000)
-        chunks = []
+        limit = CHUNK_SECONDS * 16000
+
+        def feed(frame):
+            arr = np.asarray(frame.to_ndarray(), dtype=np.float32).reshape(-1)
+            if arr.size == 0:
+                return
+            state["buf"].append(arr)
+            state["buf_len"] += int(arr.size)
+            state["total"] += int(arr.size)
+            if state["buf_len"] >= limit:
+                flush_buffer()
+
         for frame in container.decode(stream):
             for converted in resampler.resample(frame):
-                chunks.append(np.asarray(converted.to_ndarray(), dtype=np.float32).reshape(-1))
+                feed(converted)
         for converted in resampler.resample(None):
-            chunks.append(np.asarray(converted.to_ndarray(), dtype=np.float32).reshape(-1))
+            feed(converted)
+        flush_buffer()
     finally:
         container.close()
-    if not chunks:
+    if state["total"] <= 0:
         raise ValueError("no audio could be decoded from that file")
-    return np.concatenate(chunks)
+    return segments, state["detected"], state["total"] / 16000.0
 
 
 def _transcribe_faster_whisper(path, model_name, language, progress_cb):
@@ -451,22 +633,24 @@ def _transcribe_faster_whisper(path, model_name, language, progress_cb):
         progress_cb(15, "Loading the Whisper model (first run downloads it, then it's instant)…")
     model = _get_faster_whisper_model(model_name or "small")
     lang = (language or "").strip().lower() or None
+    if shutil.which("ffmpeg"):
+        return _transcribe_faster_whisper_ffmpeg(path, model, lang, progress_cb)
     try:
-        audio = _decode_media_to_audio(path, progress_cb)
+        return _transcribe_faster_whisper_pyav(path, model, lang, progress_cb)
     except ImportError:
-        audio = path  # PyAV missing (ships with faster-whisper) — let it decode itself
-    seg_iter, info = model.transcribe(audio, beam_size=5, vad_filter=True, language=lang)
-    duration = float(getattr(info, "duration", 0) or 0)
-    segments = []
-    for seg in seg_iter:
-        text = _clean_caption_text(getattr(seg, "text", ""))
-        if not text:
-            continue
-        segments.append({"start": float(seg.start), "end": float(seg.end), "text": text})
-        if progress_cb and duration > 0:
-            pct = 15 + int(75 * min(1.0, float(seg.end) / duration))
-            progress_cb(pct, f"Transcribing… {_fmt_display_ts(seg.end)} of {_fmt_display_ts(duration)}")
-    return segments, (getattr(info, "language", None) or lang or ""), duration
+        # Neither ffmpeg nor PyAV: let faster-whisper decode the path itself.
+        seg_iter, info = model.transcribe(path, vad_filter=True, beam_size=1, language=lang)
+        segments = []
+        duration = float(getattr(info, "duration", 0) or 0)
+        for seg in seg_iter:
+            text = _clean_caption_text(getattr(seg, "text", ""))
+            if not text:
+                continue
+            segments.append({"start": float(seg.start), "end": float(seg.end), "text": text})
+            if progress_cb and duration > 0:
+                pct = 15 + int(75 * min(1.0, float(seg.end) / duration))
+                progress_cb(pct, f"Transcribing… {_fmt_display_ts(seg.end)} of {_fmt_display_ts(duration)}")
+        return segments, (getattr(info, "language", None) or lang or ""), duration
 
 
 def _transcribe_openai_whisper(path, model_name, language, progress_cb):
@@ -580,7 +764,14 @@ def transcribe_media_path(path, language=None, model_name="small", progress_cb=N
             "Unsupported file type. Choose a video/audio file such as MP4, MKV, MOV, WebM, MP3 or WAV."
         )
 
-    engines = [
+    engines = []
+    if _groq_api_key():
+        # Optional cloud path from the standalone app: used only when the
+        # user sets GROQ_API_KEY themselves; local Whisper needs no key.
+        engines.append(
+            ("Groq Whisper (whisper-large-v3-turbo)", lambda: _transcribe_groq(path, language, progress_cb))
+        )
+    engines += [
         ("Whisper (faster-whisper)", lambda: _transcribe_faster_whisper(path, model_name, language, progress_cb)),
         ("Whisper (openai-whisper)", lambda: _transcribe_openai_whisper(path, model_name, language, progress_cb)),
         ("SpeechRecognition (Google Web Speech)", lambda: _transcribe_speech_recognition(path, language, progress_cb)),

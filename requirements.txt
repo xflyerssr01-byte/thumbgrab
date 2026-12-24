@@ -3,6 +3,8 @@ PyQtWebEngine>=5.15
 requests>=2.31
 Pillow>=10.0
 # Transcribe: local Whisper engine for files/direct links (YouTube captions need nothing extra)
+# Audio is extracted/chunked with ffmpeg when available (system install), else PyAV (bundled with faster-whisper).
+# Optional cloud engine: set GROQ_API_KEY to use Groq whisper-large-v3-turbo (uses requests; .env support via python-dotenv if installed).
 faster-whisper>=1.0.3
 # Optional fallbacks used automatically when present
 yt-dlp>=2024.0
