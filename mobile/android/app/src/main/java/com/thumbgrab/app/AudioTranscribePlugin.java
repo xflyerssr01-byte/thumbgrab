@@ -23,10 +23,6 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-import org.vosk.LibVosk;
-import org.vosk.LogLevel;
-import org.vosk.Model;
-import org.vosk.Recognizer;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -59,8 +55,8 @@ import java.util.regex.Pattern;
  * On-device transcription (added for the Transcribe tool; thumbnail/picker
  * code is untouched). Pipeline for both files and YouTube links:
  * extract audio with Android MediaExtractor/MediaCodec -> resample to
- * 16 kHz mono PCM -> Vosk offline recognizer (com.alphacephei:vosk-android)
- * with word timestamps grouped into segments.
+ * 16 kHz mono float -> whisper.cpp (C++, via JNI) offline transcription
+ * with segment timestamps.
  * YouTube links first try caption tracks (ANDROID_VR Innertube player);
  * without usable captions the audio track is downloaded (Range requests)
  * and transcribed the same way.
@@ -73,23 +69,10 @@ public class AudioTranscribePlugin extends Plugin {
     private static final String FALLBACK_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
     private static final int PICK_REQUEST_CODE = 7317;
 
-    private static final Map<String, String> MODEL_ZIPS = new LinkedHashMap<>();
-    static {
-        MODEL_ZIPS.put("en", "vosk-model-small-en-us-0.15");
-        MODEL_ZIPS.put("es", "vosk-model-small-es-0.42");
-        MODEL_ZIPS.put("fr", "vosk-model-small-fr-pguyot-0.3");
-        MODEL_ZIPS.put("de", "vosk-model-small-de-0.15");
-        MODEL_ZIPS.put("ru", "vosk-model-small-ru-0.15");
-        MODEL_ZIPS.put("pt", "vosk-model-small-pt-0.3");
-        MODEL_ZIPS.put("it", "vosk-model-small-it-0.4");
-        MODEL_ZIPS.put("ja", "vosk-model-small-ja-0.22");
-    }
-
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Map<String, File> uploadSessions = new ConcurrentHashMap<>();
     private PluginCall pendingCall;
-    private Model cachedModel;
-    private String cachedModelLang = "";
+    private long whisperCtx = 0;
 
     // ------------------------------------------------------------------ API
 
@@ -599,31 +582,53 @@ public class AudioTranscribePlugin extends Plugin {
     // ------------------------------------------------- decode + recognize
 
     private JSObject decodeAndTranscribe(File media, String language, String sourceLabel, String title) throws Exception {
-        String lang = language == null ? "" : language.trim().toLowerCase();
-        String modelLang = MODEL_ZIPS.containsKey(lang) ? lang : "en";
-        notifyProgress(18, "Loading the speech model (first time downloads ~40 MB)…");
-        Model model = ensureModel(modelLang);
-
-        List<Word> words = new ArrayList<>();
+        notifyProgress(15, "Extracting audio…");
         long[] durationUs = new long[]{0};
-        Recognizer rec = new Recognizer(model, 16000.0f);
-        try {
-            rec.setWords(true);
-            decodeToRecognizer(media, rec, words, durationUs);
-            collectWords(rec.getFinalResult(), words);
-        } finally {
-            try { rec.close(); } catch (Exception ignored) { }
+        float[] audio = decodeToFloatArray(media, durationUs);
+        if (audio.length < 3200) {
+            throw new Exception("No audio could be decoded from that media (less than 0.2s of audio).");
         }
-
-        List<Seg> segs = groupWords(words);
+        notifyProgress(35, "Loading the Whisper model (first time downloads ~43 MB)…");
+        ensureWhisperModel();
+        int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        String lang = language == null ? "" : language.trim().toLowerCase();
+        notifyProgress(45, "Transcribing on-device…");
+        final boolean[] done = new boolean[]{false};
+        Thread heartbeat = new Thread(() -> {
+            while (!done[0]) {
+                try { Thread.sleep(20000); } catch (InterruptedException ignored) { return; }
+                if (!done[0]) notifyProgress(70, "Transcribing on-device… (still working)");
+            }
+        });
+        heartbeat.setDaemon(true);
+        heartbeat.start();
+        int ret;
+        try {
+            ret = WhisperNative.fullTranscribe(whisperCtx, threads, audio, lang);
+        } finally {
+            done[0] = true;
+        }
+        if (ret != 0) {
+            throw new Exception("Whisper transcription failed (code " + ret + ")");
+        }
+        int count = WhisperNative.getTextSegmentCount(whisperCtx);
+        List<Seg> segs = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            String text = cleanCaptionText(WhisperNative.getTextSegment(whisperCtx, i));
+            if (text.isEmpty()) continue;
+            double t0 = WhisperNative.getTextSegmentT0(whisperCtx, i) / 100.0;
+            double t1 = WhisperNative.getTextSegmentT1(whisperCtx, i) / 100.0;
+            segs.add(new Seg(t0, Math.max(t1, t0), text));
+        }
         if (segs.isEmpty()) {
             throw new Exception("No speech could be recognised in that media.");
         }
-        return buildResult(segs, modelLang, "Vosk (on-device)", sourceLabel, title,
-                durationUs[0] > 0 ? durationUs[0] / 1000000.0 : segs.get(segs.size() - 1).end);
+        notifyProgress(92, "Almost done…");
+        double duration = durationUs[0] > 0 ? durationUs[0] / 1000000.0 : audio.length / 16000.0;
+        return buildResult(segs, lang, "Whisper tiny (whisper.cpp)", sourceLabel, title, duration);
     }
 
-    private void decodeToRecognizer(File media, Recognizer rec, List<Word> words, long[] durationUs) throws Exception {
+    private float[] decodeToFloatArray(File media, long[] durationUs) throws Exception {
         MediaExtractor extractor = new MediaExtractor();
         try {
             extractor.setDataSource(media.getAbsolutePath());
@@ -668,7 +673,7 @@ public class AudioTranscribePlugin extends Plugin {
                 ? format.getInteger(MediaFormat.KEY_PCM_ENCODING) : MediaCodecInfoEncoding.PCM_16BIT;
 
         LinearResampler resampler = new LinearResampler(inRate, 16000);
-        PcmFeeder feeder = new PcmFeeder(rec, words);
+        FloatCollector feeder = new FloatCollector();
         boolean sawEos = false;
         boolean outEos = false;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -722,12 +727,12 @@ public class AudioTranscribePlugin extends Plugin {
             }
             // flush resampler tail
             resampler.flush(feeder);
-            feeder.flush(rec, words);
         } finally {
             try { codec.stop(); } catch (Exception ignored) { }
             try { codec.release(); } catch (Exception ignored) { }
             extractor.release();
         }
+        return feeder.toFloatArray();
     }
 
     private static final class MediaCodecInfoEncoding {
@@ -834,103 +839,32 @@ public class AudioTranscribePlugin extends Plugin {
         }
     }
 
-    /** Accumulates 16 kHz float samples, converts to PCM16 bytes and feeds the recognizer. */
-    static class PcmFeeder implements LinearResampler.Sink {
-        private final Recognizer rec;
-        private final List<Word> words;
-        private final ByteArrayOutputStream pending = new ByteArrayOutputStream();
-
-        PcmFeeder(Recognizer rec, List<Word> words) {
-            this.rec = rec;
-            this.words = words;
-        }
+    /** Collects 16 kHz mono float samples decoded from the media file. */
+    static class FloatCollector implements LinearResampler.Sink {
+        private float[] buf = new float[1 << 16];
+        private int size = 0;
 
         @Override
         public void onSamples(float[] mono16k) {
-            byte[] pcm = new byte[mono16k.length * 2];
-            for (int i = 0; i < mono16k.length; i++) {
-                float v = Math.max(-1f, Math.min(1f, mono16k[i]));
-                int s = (int) (v * 32767f);
-                pcm[i * 2] = (byte) (s & 0xFF);
-                pcm[i * 2 + 1] = (byte) ((s >> 8) & 0xFF);
-            }
-            try {
-                pending.write(pcm);
-                byte[] all = pending.toByteArray();
-                if (all.length >= 3200) { // >= 100 ms blocks
-                    int usable = (all.length / 3200) * 3200;
-                    if (rec.acceptWaveForm(all, usable)) {
-                        collectWordsStatic(rec.getResult(), words);
-                    }
-                    pending.reset();
-                    if (all.length > usable) pending.write(all, usable, all.length - usable);
-                }
-            } catch (IOException ignored) { }
+            ensure(size + mono16k.length);
+            System.arraycopy(mono16k, 0, buf, size, mono16k.length);
+            size += mono16k.length;
         }
 
-        void flush(Recognizer rec, List<Word> words) {
-            try {
-                byte[] all = pending.toByteArray();
-                pending.reset();
-                if (all.length > 0) {
-                    if (rec.acceptWaveForm(all, all.length)) {
-                        collectWordsStatic(rec.getResult(), words);
-                    }
-                }
-            } catch (Exception ignored) { }
+        private void ensure(int needed) {
+            if (needed <= buf.length) return;
+            int n = buf.length;
+            while (n < needed) n *= 2;
+            float[] nb = new float[n];
+            System.arraycopy(buf, 0, nb, 0, size);
+            buf = nb;
         }
-    }
 
-    private void collectWords(String json, List<Word> words) {
-        collectWordsStatic(json, words);
-    }
-
-    private static void collectWordsStatic(String json, List<Word> words) {
-        if (json == null || json.isEmpty()) return;
-        try {
-            JSONObject obj = new JSONObject(json);
-            JSONArray arr = obj.optJSONArray("result");
-            if (arr == null) return;
-            int before = words.size();
-            List<Word> batch = new ArrayList<>();
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject w = arr.optJSONObject(i);
-                if (w == null) continue;
-                String word = w.optString("word", "").trim();
-                if (word.isEmpty()) continue;
-                batch.add(new Word(word, w.optDouble("start", 0), w.optDouble("end", 0)));
-            }
-            // Avoid duplicates if the same endpoint result is collected twice:
-            // drop words that start before the last collected word's end.
-            double lastEnd = words.isEmpty() ? -1 : words.get(words.size() - 1).end;
-            for (Word w : batch) {
-                if (w.start >= lastEnd - 0.001) {
-                    words.add(w);
-                    lastEnd = w.end;
-                }
-            }
-        } catch (Exception ignored) { }
-    }
-
-    private List<Seg> groupWords(List<Word> words) {
-        List<Seg> segs = new ArrayList<>();
-        StringBuilder cur = new StringBuilder();
-        double curStart = 0;
-        double curEnd = 0;
-        for (Word w : words) {
-            if (cur.length() == 0) {
-                curStart = w.start;
-            } else if (w.start - curEnd > 0.9 || w.end - curStart > 10.0) {
-                segs.add(new Seg(curStart, curEnd, cur.toString().trim()));
-                cur = new StringBuilder();
-                curStart = w.start;
-            }
-            if (cur.length() > 0) cur.append(' ');
-            cur.append(w.word);
-            curEnd = w.end;
+        float[] toFloatArray() {
+            float[] out = new float[size];
+            System.arraycopy(buf, 0, out, 0, size);
+            return out;
         }
-        if (cur.length() > 0) segs.add(new Seg(curStart, curEnd, cur.toString().trim()));
-        return segs;
     }
 
     private JSObject buildResult(List<Seg> segs, String language, String engine,
@@ -960,60 +894,35 @@ public class AudioTranscribePlugin extends Plugin {
 
     // ------------------------------------------------------------ models
 
-    private synchronized Model ensureModel(String lang) throws Exception {
-        String zipName = MODEL_ZIPS.get(lang);
-        if (zipName == null) zipName = MODEL_ZIPS.get("en");
-        File baseDir = new File(getContext().getFilesDir(), "vosk-models");
-        File modelDir = new File(baseDir, zipName);
-        File marker = new File(modelDir, ".ready");
-        if (marker.exists() && new File(modelDir, "am").exists()) {
-            return modelFor(modelDir, lang);
-        }
-        notifyProgress(18, "Downloading the speech model (first time only, ~40 MB)…");
-        if (!baseDir.exists()) baseDir.mkdirs();
-        File zipFile = new File(getContext().getCacheDir(), zipName + ".zip");
-        downloadToFile("https://alphacephei.com/vosk/models/" + zipName + ".zip", zipFile);
-        notifyProgress(42, "Unpacking the speech model…");
-        unzip(zipFile, baseDir);
-        zipFile.delete();
-        if (!marker.exists()) {
-            // unzip may have created the folder or nested it; normalize.
-            File nested = new File(baseDir, zipName);
-            if (!nested.exists()) {
-                File[] kids = baseDir.listFiles();
-                if (kids != null) {
-                    for (File k : kids) {
-                        if (k.isDirectory() && new File(k, "am").exists()) {
-                            // rename/move into place by symlink-free copy marker handled by path choice below
-                            modelDir = k;
-                            break;
-                        }
-                    }
-                }
+    private void ensureWhisperModel() throws Exception {
+        File dir = new File(getContext().getFilesDir(), "whisper-models");
+        if (!dir.exists()) dir.mkdirs();
+        File model = new File(dir, "ggml-tiny-q8_0.bin");
+        if (!model.exists() || model.length() < 10000000L) {
+            notifyProgress(18, "Downloading the Whisper model (first time only, ~43 MB)…");
+            File tmp = new File(dir, "ggml-tiny-q8_0.bin.tmp");
+            downloadToFile("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q8_0.bin", tmp);
+            if (model.exists()) model.delete();
+            if (!tmp.renameTo(model)) {
+                throw new Exception("Could not save the downloaded Whisper model");
             }
-            File m = new File(modelDir, ".ready");
-            m.createNewFile();
         }
-        notifyProgress(48, "Speech model ready.");
-        return modelFor(modelDir, lang);
-    }
-
-    private Model modelFor(File modelDir, String lang) throws Exception {
-        if (cachedModel != null && cachedModelLang.equals(lang)) return cachedModel;
-        if (cachedModel != null) {
-            try { cachedModel.close(); } catch (Exception ignored) { }
-            cachedModel = null;
+        if (whisperCtx == 0) {
+            notifyProgress(45, "Loading the Whisper engine…");
+            WhisperNative.loadLibrary();
+            long ctx = WhisperNative.initContext(model.getAbsolutePath());
+            if (ctx == 0) {
+                throw new Exception("Whisper failed to load the model file (its download may be corrupt) — please clear the app storage and retry");
+            }
+            whisperCtx = ctx;
         }
-        cachedModel = new Model(modelDir.getAbsolutePath());
-        cachedModelLang = lang;
-        return cachedModel;
     }
 
     private void downloadToFile(String urlStr, File dest) throws Exception {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setRequestProperty("User-Agent", DESKTOP_UA);
         conn.setConnectTimeout(30000);
-        conn.setReadTimeout(300000);
+        conn.setReadTimeout(600000);
         conn.connect();
         int code = conn.getResponseCode();
         if (code < 200 || code >= 300) {
@@ -1021,47 +930,22 @@ public class AudioTranscribePlugin extends Plugin {
         }
         long total = conn.getContentLengthLong();
         long done = 0;
+        long lastNotify = 0;
         try (InputStream in = new BufferedInputStream(conn.getInputStream());
              OutputStream out = new BufferedOutputStream(new FileOutputStream(dest))) {
             byte[] buf = new byte[8192];
             int n;
-            long lastNotify = 0;
             while ((n = in.read(buf)) >= 0) {
                 if (n == 0) continue;
                 out.write(buf, 0, n);
                 done += n;
                 if (total > 0 && done - lastNotify > total / 20) {
                     lastNotify = done;
-                    notifyProgress(18 + (int) (25 * done / (double) total), "Downloading the speech model… " + (done / (1024 * 1024)) + " MB");
+                    notifyProgress(18 + (int) (25 * done / (double) total), "Downloading the Whisper model… " + (done / (1024 * 1024)) + " MB");
                 }
             }
         } finally {
             conn.disconnect();
-        }
-    }
-
-    private void unzip(File zipFile, File destDir) throws Exception {
-        String destCanonical = destDir.getCanonicalPath();
-        try (ZipInputStream zin = new ZipInputStream(new FileInputStream(zipFile))) {
-            ZipEntry entry;
-            byte[] buf = new byte[8192];
-            while ((entry = zin.getNextEntry()) != null) {
-                File target = new File(destDir, entry.getName());
-                String targetCanonical = target.getCanonicalPath();
-                if (!targetCanonical.startsWith(destCanonical)) {
-                    continue; // zip-slip guard
-                }
-                if (entry.isDirectory()) {
-                    target.mkdirs();
-                } else {
-                    target.getParentFile().mkdirs();
-                    try (OutputStream out = new BufferedOutputStream(new FileOutputStream(target))) {
-                        int n;
-                        while ((n = zin.read(buf)) >= 0) out.write(buf, 0, n);
-                    }
-                }
-                zin.closeEntry();
-            }
         }
     }
 
@@ -1236,17 +1120,6 @@ public class AudioTranscribePlugin extends Plugin {
             this.start = start;
             this.end = end;
             this.text = text;
-        }
-    }
-
-    static class Word {
-        String word;
-        double start;
-        double end;
-        Word(String word, double start, double end) {
-            this.word = word;
-            this.start = start;
-            this.end = end;
         }
     }
 
