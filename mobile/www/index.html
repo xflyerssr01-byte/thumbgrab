@@ -18,6 +18,9 @@
       </span>
       <span class="brand-name">ThumbGrab</span>
     </div>
+    <button id="refreshAppBtn" class="refresh-btn" type="button" title="Refresh app" aria-label="Refresh app">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+    </button>
   </header>
 
   <main class="page">
@@ -215,7 +218,7 @@
       <section class="transcribe-card" id="transcribeView" hidden aria-label="Transcription">
         <div class="picker-head">
           <h2 class="picker-title">Transcribe</h2>
-          <p class="picker-sub">Choose a video or audio file, or paste a YouTube link. Files are transcribed on your phone with Whisper (first use downloads the ~40 MB model once); YouTube links use the video's captions when available.</p>
+          <p class="picker-sub">Choose a video or audio file, or paste a YouTube link. Audio is extracted and transcribed on your phone (first use downloads the ~40 MB speech model once); YouTube links use captions when available, otherwise the audio track is transcribed.</p>
         </div>
 
         <div class="picker-mode" role="group" aria-label="Transcription source">

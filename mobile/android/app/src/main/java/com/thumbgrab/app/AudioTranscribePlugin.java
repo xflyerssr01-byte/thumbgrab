@@ -9,6 +9,7 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.net.Uri;
 import android.provider.OpenableColumns;
+import android.util.Base64;
 
 import androidx.activity.result.ActivityResult;
 
@@ -44,6 +45,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
@@ -83,6 +86,7 @@ public class AudioTranscribePlugin extends Plugin {
     }
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Map<String, File> uploadSessions = new ConcurrentHashMap<>();
     private PluginCall pendingCall;
     private Model cachedModel;
     private String cachedModelLang = "";
@@ -136,6 +140,72 @@ public class AudioTranscribePlugin extends Plugin {
                 if (tmp != null) {
                     try { tmp.delete(); } catch (Exception ignored) { }
                 }
+            }
+        });
+    }
+
+    // Chunked file upload from the WebView file input (avoids relying on the
+    // SAF activity-result callback on device): begin -> append* -> finish.
+    @PluginMethod
+    public void beginFile(PluginCall call) {
+        String name = call.getString("name", "file");
+        String safe = name.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safe.isEmpty() || safe.length() > 120) safe = "file";
+        String sessionId = UUID.randomUUID().toString();
+        File tmp = new File(getContext().getCacheDir(), "upload_" + sessionId + "_" + safe);
+        uploadSessions.put(sessionId, tmp);
+        JSObject out = new JSObject();
+        out.put("sessionId", sessionId);
+        call.resolve(out);
+    }
+
+    @PluginMethod
+    public void appendFileChunk(PluginCall call) {
+        String sessionId = call.getString("sessionId", "");
+        String dataB64 = call.getString("dataBase64", "");
+        File tmp = uploadSessions.get(sessionId);
+        if (tmp == null) {
+            call.reject("Unknown upload session");
+            return;
+        }
+        try {
+            byte[] bytes = Base64.decode(dataB64, Base64.DEFAULT);
+            try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp, true))) {
+                out.write(bytes);
+            }
+            JSObject out = new JSObject();
+            out.put("received", tmp.length());
+            call.resolve(out);
+        } catch (Exception e) {
+            call.reject("Could not store upload chunk: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void finishFileTranscribe(PluginCall call) {
+        if (pendingCall != null) {
+            call.reject("A transcription is already in progress");
+            return;
+        }
+        String sessionId = call.getString("sessionId", "");
+        String language = call.getString("language", "");
+        String displayName = call.getString("name", "file");
+        File tmp = uploadSessions.remove(sessionId);
+        if (tmp == null || !tmp.exists()) {
+            call.reject("Upload session expired — please choose the file again");
+            return;
+        }
+        pendingCall = call;
+        executor.execute(() -> {
+            try {
+                JSObject res = decodeAndTranscribe(tmp, language, "File · " + displayName, displayName);
+                if (pendingCall == call) pendingCall = null;
+                call.resolve(res);
+            } catch (Exception e) {
+                if (pendingCall == call) pendingCall = null;
+                call.reject(friendlyError(e));
+            } finally {
+                try { tmp.delete(); } catch (Exception ignored) { }
             }
         });
     }
