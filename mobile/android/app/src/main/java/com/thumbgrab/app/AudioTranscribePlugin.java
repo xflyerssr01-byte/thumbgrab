@@ -593,7 +593,7 @@ public class AudioTranscribePlugin extends Plugin {
         }
         notifyProgress(35, "Loading the Whisper model (first time downloads ~43 MB)…");
         ensureWhisperModel();
-        int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        int threads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
         String lang = language == null ? "" : language.trim().toLowerCase();
         notifyProgress(45, "Transcribing on-device…");
         final boolean[] done = new boolean[]{false};
@@ -786,6 +786,7 @@ public class AudioTranscribePlugin extends Plugin {
         private float prevLast = 0f;
         private boolean havePrev = false;
         private boolean flushed = false;
+        private float[] outBuf = new float[1024];
 
         LinearResampler(int inRate, int outRate) {
             this.ratio = (double) inRate / (double) outRate;
@@ -795,38 +796,42 @@ public class AudioTranscribePlugin extends Plugin {
 
         void feed(float[] mono, Sink sink) {
             if (mono.length == 0) return;
-            List<Float> out = new ArrayList<>();
             int n = mono.length;
+            int need = (int) (n * ratio) + 2;
+            if (need > outBuf.length) ensureOutBuf(Math.max(need, outBuf.length * 2));
+            int w = 0;
             while (true) {
                 long lo = (long) Math.floor(nextPos);
                 double frac = nextPos - lo;
                 long loRel = lo - chunkStart;
                 if (loRel >= n) break;
                 if (loRel + 1 >= n && frac > 0) break; // need next chunk's first sample
+                if (w >= outBuf.length) ensureOutBuf(outBuf.length * 2);
                 float a = sampleAt(mono, loRel);
                 float b = sampleAt(mono, loRel + 1);
-                out.add(a * (1f - (float) frac) + b * (float) frac);
+                outBuf[w++] = (float) (a * (1.0 - frac) + b * frac);
                 nextPos += ratio;
             }
             prevLast = mono[n - 1];
             havePrev = true;
             chunkStart += n;
-            if (!out.isEmpty()) sink.onSamples(toFloatArray(out));
+            if (w > 0) sink.onSamples(sliceOf(outBuf, w));
         }
 
         void flush(Sink sink) {
             if (flushed) return;
             flushed = true;
-            List<Float> out = new ArrayList<>();
+            int w = 0;
             while (true) {
                 long lo = (long) Math.floor(nextPos);
                 long loRel = lo - chunkStart;
                 if (loRel >= 0) break;
                 // positions before current chunk use prevLast
-                out.add(prevLast);
+                if (w >= outBuf.length) ensureOutBuf(outBuf.length * 2);
+                outBuf[w++] = prevLast;
                 nextPos += ratio;
             }
-            if (!out.isEmpty()) sink.onSamples(toFloatArray(out));
+            if (w > 0) sink.onSamples(sliceOf(outBuf, w));
         }
 
         private float sampleAt(float[] mono, long rel) {
@@ -835,10 +840,19 @@ public class AudioTranscribePlugin extends Plugin {
             return mono[(int) rel];
         }
 
-        private float[] toFloatArray(List<Float> list) {
-            float[] arr = new float[list.size()];
-            for (int i = 0; i < list.size(); i++) arr[i] = list.get(i);
+        private float[] sliceOf(float[] src, int len) {
+            float[] arr = new float[len];
+            System.arraycopy(src, 0, arr, 0, len);
             return arr;
+        }
+
+        private void ensureOutBuf(int need) {
+            if (need <= outBuf.length) return;
+            int n = outBuf.length;
+            while (n < need) n *= 2;
+            float[] nb = new float[n];
+            System.arraycopy(outBuf, 0, nb, 0, outBuf.length);
+            outBuf = nb;
         }
     }
 

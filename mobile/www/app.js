@@ -1405,7 +1405,7 @@ import * as TUtils from './transcribe-utils.js';
       (e) => { settled = true; throw e; }
     );
     while (!settled) {
-      await new Promise((r) => setTimeout(r, 3000));
+      await new Promise((r) => setTimeout(r, 1000));
       if (settled) break;
       try {
         const lp = await promiseWithTimeout(plugin.getLastProgress(), 10000, 'native progress poll');
