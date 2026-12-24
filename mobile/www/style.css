@@ -726,3 +726,13 @@ img, svg { display: block; }
 .transcribe-text:focus { border-color: #AECBFA; background: #fff; box-shadow: 0 0 0 3px rgba(66,133,244,.15); }
 
 .transcribe-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
+
+.refresh-btn {
+  width: 30px; height: 30px; flex-shrink: 0;
+  border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--ink-2);
+  transition: background-color var(--ease), transform var(--ease);
+}
+.refresh-btn:hover { background: var(--hover); }
+.refresh-btn:active { transform: rotate(-40deg); }
