@@ -72,6 +72,9 @@ public class AudioTranscribePlugin extends Plugin {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Map<String, File> uploadSessions = new ConcurrentHashMap<>();
     private PluginCall pendingCall;
+    private volatile int lastProgressPct = 0;
+    private volatile String lastProgressText = "";
+    private volatile long lastProgressAt = 0;
     private long whisperCtx = 0;
 
     // ------------------------------------------------------------------ API
@@ -116,7 +119,7 @@ public class AudioTranscribePlugin extends Plugin {
                 JSObject res = decodeAndTranscribe(tmp, language, "File · " + name, name);
                 if (pendingCall == call) pendingCall = null;
                 call.resolve(res);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 if (pendingCall == call) pendingCall = null;
                 call.reject(friendlyError(e));
             } finally {
@@ -184,7 +187,7 @@ public class AudioTranscribePlugin extends Plugin {
                 JSObject res = decodeAndTranscribe(tmp, language, "File · " + displayName, displayName);
                 if (pendingCall == call) pendingCall = null;
                 call.resolve(res);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 if (pendingCall == call) pendingCall = null;
                 call.reject(friendlyError(e));
             } finally {
@@ -207,7 +210,7 @@ public class AudioTranscribePlugin extends Plugin {
                 JSObject res = transcribeYoutubeInternal(url, language);
                 if (pendingCall == call) pendingCall = null;
                 call.resolve(res);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 if (pendingCall == call) pendingCall = null;
                 call.reject(friendlyError(e));
             }
@@ -909,7 +912,11 @@ public class AudioTranscribePlugin extends Plugin {
         }
         if (whisperCtx == 0) {
             notifyProgress(45, "Loading the Whisper engine…");
-            WhisperNative.loadLibrary();
+            try {
+                WhisperNative.loadLibrary();
+            } catch (Throwable t) {
+                throw new Exception("Could not load the Whisper native library: " + t.getMessage());
+            }
             long ctx = WhisperNative.initContext(model.getAbsolutePath());
             if (ctx == 0) {
                 throw new Exception("Whisper failed to load the model file (its download may be corrupt) — please clear the app storage and retry");
@@ -952,6 +959,9 @@ public class AudioTranscribePlugin extends Plugin {
     // ------------------------------------------------------------ helpers
 
     private void notifyProgress(int pct, String text) {
+        lastProgressPct = pct;
+        lastProgressText = text == null ? "" : text;
+        lastProgressAt = System.currentTimeMillis();
         try {
             JSObject data = new JSObject();
             data.put("pct", pct);
@@ -960,7 +970,16 @@ public class AudioTranscribePlugin extends Plugin {
         } catch (Exception ignored) { }
     }
 
-    private String friendlyError(Exception e) {
+    @PluginMethod
+    public void getLastProgress(PluginCall call) {
+        JSObject out = new JSObject();
+        out.put("pct", lastProgressPct);
+        out.put("text", lastProgressText);
+        out.put("at", lastProgressAt);
+        call.resolve(out);
+    }
+
+    private String friendlyError(Throwable e) {
         String msg = e.getMessage();
         if (msg == null || msg.isEmpty()) msg = e.toString();
         return msg;

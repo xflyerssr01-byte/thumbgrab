@@ -115,6 +115,7 @@ import * as TUtils from './transcribe-utils.js';
   let nativeProgressWired = false;
   let nativeLastProgressAt = 0;
   let lastNativeError = '';
+  let transcribeStartedAt = 0;
   let nativeFileFallbackActive = false;
 
   const isNative = !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform());
@@ -1345,6 +1346,7 @@ import * as TUtils from './transcribe-utils.js';
 
   function setTranscribeBusy(isBusy) {
     transcribeBusy = isBusy;
+    if (isBusy) transcribeStartedAt = Date.now();
     if (transcribeBtnLabel) transcribeBtnLabel.textContent = isBusy ? 'Transcribing…' : 'Transcribe';
     if (transcribeUrlInput) transcribeUrlInput.disabled = isBusy;
     if (transcribePasteBtn) transcribePasteBtn.disabled = isBusy;
@@ -1362,22 +1364,30 @@ import * as TUtils from './transcribe-utils.js';
     if (text && transcribeProgressText) transcribeProgressText.textContent = text;
   }
 
+  function promiseWithTimeout(promise, ms, label) {
+    return Promise.race([
+      promise,
+      new Promise((resolve, reject) => setTimeout(() => reject(new Error(label + ' timed out')), ms))
+    ]);
+  }
+
   async function getNativeTranscriber() {
     if (!isNative) return null;
     if (nativeTranscriber) return nativeTranscriber;
     try {
-      const core = await import('@capacitor/core');
+      const core = await promiseWithTimeout(import('@capacitor/core'), 8000, 'load Capacitor core');
       const plugin = core.registerPlugin('AudioTranscribe');
-      if (!plugin || typeof plugin.pickAndTranscribeFile !== 'function') return null;
+      if (!plugin || typeof plugin.beginFile !== 'function') return null;
       nativeTranscriber = plugin;
       if (!nativeProgressWired) {
         nativeProgressWired = true;
         try {
-          plugin.addListener('transcribeProgress', (e) => {
+          const lp = plugin.addListener('transcribeProgress', (e) => {
             nativeLastProgressAt = Date.now();
             if (transcribeBusy && e) setTranscribeProgress(e.pct, e.text);
           });
-        } catch (err) { /* progress events are best-effort */ }
+          if (lp && typeof lp.catch === 'function') lp.catch(() => { /* polling below is primary */ });
+        } catch (err) { /* progress polling below is primary */ }
       }
       return nativeTranscriber;
     } catch (e) {
@@ -1385,27 +1395,35 @@ import * as TUtils from './transcribe-utils.js';
     }
   }
 
-  function raceWithInactivity(promise, idleMs) {
+  // Await a long native call while polling its progress reporter. Rejects when
+  // the native side has been silent for idleMs instead of hanging forever.
+  async function awaitNativeWithProgress(plugin, promise, idleMs) {
     nativeLastProgressAt = Date.now();
-    return new Promise((resolve, reject) => {
-      const timer = setInterval(() => {
-        if (Date.now() - nativeLastProgressAt > idleMs) {
-          clearInterval(timer);
-          reject(new Error('native transcription stalled (no progress for ' + Math.round(idleMs / 1000) + 's)'));
+    let settled = false;
+    const tracked = promise.then(
+      (v) => { settled = true; return v; },
+      (e) => { settled = true; throw e; }
+    );
+    while (!settled) {
+      await new Promise((r) => setTimeout(r, 3000));
+      if (settled) break;
+      try {
+        const lp = await promiseWithTimeout(plugin.getLastProgress(), 10000, 'native progress poll');
+        if (lp && lp.at) {
+          nativeLastProgressAt = lp.at;
+          if (transcribeBusy) setTranscribeProgress(lp.pct, lp.text);
         }
-      }, 1000);
-      promise.then(
-        (v) => { clearInterval(timer); resolve(v); },
-        (e) => { clearInterval(timer); reject(e); }
-      );
-    });
+      } catch (e) { /* poll failed; inactivity check below still applies */ }
+      if (!settled && Date.now() - nativeLastProgressAt > idleMs) {
+        throw new Error('native transcription stalled (no progress for ' + Math.round(idleMs / 1000) + 's)');
+      }
+    }
+    return tracked;
   }
 
   // Native YouTube transcription. Returns true when the result was rendered,
   // false when the caller should fall back to the JS flow.
   async function startNativeTranscription(kind, value) {
-    const plugin = await getNativeTranscriber();
-    if (!plugin) return false;
     const language = transcribeLangSelect ? transcribeLangSelect.value : '';
     lastTranscript = null;
     lastNativeError = '';
@@ -1413,8 +1431,15 @@ import * as TUtils from './transcribe-utils.js';
     setTranscribeBusy(true);
     setTranscribeProgress(5, 'Preparing your link…');
     setTranscribeStatus('Transcribing from link…', '');
+    const plugin = await getNativeTranscriber();
+    if (!plugin) {
+      setTranscribeBusy(false);
+      if (transcribeProgressWrap) transcribeProgressWrap.hidden = true;
+      return false;
+    }
     try {
-      const res = await raceWithInactivity(
+      const res = await awaitNativeWithProgress(
+        plugin,
         plugin.transcribeYoutube({ url: value, language: language }),
         180000
       );
@@ -1440,13 +1465,8 @@ import * as TUtils from './transcribe-utils.js';
 
   // Native file transcription: the WebView file input picks the file (that
   // chooser works everywhere), bytes are streamed to the native plugin in
-  // chunks, and MediaExtractor + Vosk do the rest on-device.
+  // chunks, and MediaExtractor + whisper.cpp do the rest on-device.
   async function startNativeFileUpload(file) {
-    const plugin = await getNativeTranscriber();
-    if (!plugin) {
-      startTranscription('file', file);
-      return;
-    }
     const language = transcribeLangSelect ? transcribeLangSelect.value : '';
     lastTranscript = null;
     lastNativeError = '';
@@ -1454,8 +1474,16 @@ import * as TUtils from './transcribe-utils.js';
     setTranscribeBusy(true);
     setTranscribeProgress(5, 'Uploading file to the transcription engine…');
     setTranscribeStatus('Transcribing your file…', '');
+    const plugin = await promiseWithTimeout(getNativeTranscriber(), 10000, 'load transcription plugin')
+      .catch(() => null);
+    if (!plugin) {
+      setTranscribeBusy(false);
+      if (transcribeProgressWrap) transcribeProgressWrap.hidden = true;
+      startTranscription('file', file);
+      return;
+    }
     try {
-      const begin = await plugin.beginFile({ name: file.name });
+      const begin = await promiseWithTimeout(plugin.beginFile({ name: file.name }), 20000, 'start file upload');
       const sessionId = begin && begin.sessionId;
       if (!sessionId) throw new Error('could not start file upload');
       const CHUNK = 512 * 1024;
@@ -1463,15 +1491,19 @@ import * as TUtils from './transcribe-utils.js';
       while (offset < file.size) {
         const slice = file.slice(offset, Math.min(file.size, offset + CHUNK));
         const b64 = await blobToBase64(slice);
-        await plugin.appendFileChunk({ sessionId: sessionId, dataBase64: b64 });
+        await promiseWithTimeout(
+          plugin.appendFileChunk({ sessionId: sessionId, dataBase64: b64 }),
+          60000,
+          'file upload chunk'
+        );
         offset += slice.size;
         setTranscribeProgress(
           5 + Math.round(25 * (offset / file.size)),
           'Uploading file… ' + formatBytes(offset) + ' of ' + formatBytes(file.size)
         );
       }
-      nativeLastProgressAt = Date.now();
-      const res = await raceWithInactivity(
+      const res = await awaitNativeWithProgress(
+        plugin,
         plugin.finishFileTranscribe({ sessionId: sessionId, language: language, name: file.name }),
         180000
       );
@@ -1526,7 +1558,16 @@ import * as TUtils from './transcribe-utils.js';
   }
 
   function handleTranscribeButton() {
-    if (transcribeBusy) return;
+    if (transcribeBusy) {
+      // Safety net: a wedged job must never swallow taps forever.
+      if (Date.now() - transcribeStartedAt > 600000) {
+        setTranscribeBusy(false);
+        if (transcribeProgressWrap) transcribeProgressWrap.hidden = true;
+      } else {
+        return;
+      }
+    }
+    setTranscribeStatus('Starting transcription…', '');
     if (transcribeMode === 'link') {
       const url = transcribeUrlInput ? transcribeUrlInput.value.trim() : '';
       if (!url) {
