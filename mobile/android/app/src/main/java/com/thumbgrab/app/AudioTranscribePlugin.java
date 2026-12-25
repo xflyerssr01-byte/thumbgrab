@@ -915,36 +915,40 @@ public class AudioTranscribePlugin extends Plugin {
     }
 
     private float[] toMonoFloat(ByteBuffer buf, int channels, int encoding) {
-        int frames = 0;
+        int ch = Math.max(1, channels);
+        int base = buf.position(); // info.offset set by the decoder; absolute get() ignores position
+        int remaining = buf.remaining();
         float[] monoTmp;
         if (encoding == AudioFormat.ENCODING_PCM_FLOAT) {
-            buf.order(ByteOrder.nativeOrder());
-            int floats = buf.remaining() / 4;
-            frames = channels > 0 ? floats / channels : floats;
+            buf.order(ByteOrder.LITTLE_ENDIAN);
+            int floats = remaining / 4;
+            int frames = floats / ch;
             monoTmp = new float[Math.max(0, frames)];
             for (int i = 0; i < frames; i++) {
-                float sum = 0;
-                for (int c = 0; c < channels; c++) sum += buf.getFloat((i * channels + c) * 4);
-                monoTmp[i] = sum / Math.max(1, channels);
+                float sum = 0f;
+                int o = base + i * ch * 4;
+                for (int c = 0; c < ch; c++) sum += buf.getFloat(o + c * 4);
+                monoTmp[i] = sum / ch;
             }
         } else if (encoding == AudioFormat.ENCODING_PCM_8BIT) {
-            int bytes = buf.remaining();
-            frames = channels > 0 ? bytes / channels : bytes;
+            int frames = remaining / ch;
             monoTmp = new float[Math.max(0, frames)];
             for (int i = 0; i < frames; i++) {
-                float sum = 0;
-                for (int c = 0; c < channels; c++) sum += (buf.get((i * channels + c) & 0xFF) - 128) / 128.0f;
-                monoTmp[i] = sum / Math.max(1, channels);
+                float sum = 0f;
+                int o = base + i * ch;
+                for (int c = 0; c < ch; c++) sum += ((buf.get(o + c) & 0xFF) - 128) / 128.0f;
+                monoTmp[i] = sum / ch;
             }
         } else { // PCM 16-bit (default)
             buf.order(ByteOrder.LITTLE_ENDIAN);
-            int shorts = buf.remaining() / 2;
-            frames = channels > 0 ? shorts / channels : shorts;
+            int shorts = remaining / 2;
+            int frames = shorts / ch;
             monoTmp = new float[Math.max(0, frames)];
             for (int i = 0; i < frames; i++) {
-                float sum = 0;
-                for (int c = 0; c < channels; c++) sum += buf.getShort((i * channels + c) * 2) / 32768.0f;
-                monoTmp[i] = sum / Math.max(1, channels);
+                float sum = 0f;
+                int o = base + i * ch * 2;
+                for (int c = 0; c < ch; c++) sum += buf.getShort(o + c * 2) / 32768.0f;
+                monoTmp[i] = sum / ch;
             }
         }
         return monoTmp;
@@ -1205,14 +1209,34 @@ public class AudioTranscribePlugin extends Plugin {
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             byte[] magic = new byte[4];
             raf.readFully(magic);
-            return magic[0] == 'g' && magic[1] == 'g' && magic[2] == 'm' && magic[3] == 'l';
+            // GGML files start with GGML_FILE_MAGIC = 0x67676d6c ("ggml" as a
+            // little-endian uint32), i.e. the bytes 'l','m','g','g' on disk.
+            // (Checking ASCII "ggml" rejected every valid model download.)
+            return magic[0] == 'l' && magic[1] == 'm' && magic[2] == 'g' && magic[3] == 'g';
         } catch (Exception e) {
             return false;
         }
     }
 
+    private void logModelRejected(String label, File f, long expectedBytes) {
+        try {
+            String magic = "";
+            try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+                byte[] m = new byte[4];
+                raf.readFully(m);
+                StringBuilder sb = new StringBuilder();
+                for (byte b : m) sb.append(String.format("%02x ", b));
+                magic = sb.toString().trim();
+            } catch (Exception ignored) { }
+            Log.w(TAG, label + " rejected: size=" + f.length() + " expected=" + expectedBytes
+                    + " magic=[" + magic + "]");
+        } catch (Throwable ignored) { }
+    }
+
     private boolean isValidWhisperModel(File f) {
-        return isValidModelFile(f, WHISPER_MODEL_BYTES);
+        boolean ok = isValidModelFile(f, WHISPER_MODEL_BYTES);
+        if (!ok && f.exists()) logModelRejected("Whisper model", f, WHISPER_MODEL_BYTES);
+        return ok;
     }
 
     private void moveIntoPlace(File tmp, File dest) throws Exception {
@@ -1254,7 +1278,6 @@ public class AudioTranscribePlugin extends Plugin {
 
     private String ensureVadModelPath() {
         if (vadModelChecked) return vadModelPathCache;
-        vadModelChecked = true;
         try {
             File dir = new File(getContext().getFilesDir(), "whisper-models");
             if (!dir.exists()) dir.mkdirs();
@@ -1264,16 +1287,18 @@ public class AudioTranscribePlugin extends Plugin {
                 try {
                     downloadToFile(VAD_MODEL_URL, tmp);
                     if (!isValidModelFile(tmp, VAD_MODEL_BYTES)) {
+                        logModelRejected("VAD model", tmp, VAD_MODEL_BYTES);
                         throw new Exception("VAD model download incomplete");
                     }
                     moveIntoPlace(tmp, vad);
                 } catch (Exception e) {
                     try { tmp.delete(); } catch (Exception ignored) { }
                     Log.w(TAG, "VAD model unavailable, transcribing without VAD", e);
-                    return null;
+                    return null; // not cached: retry next job
                 }
             }
             vadModelPathCache = vad.getAbsolutePath();
+            vadModelChecked = true;
         } catch (Throwable t) {
             Log.w(TAG, "VAD model setup failed, transcribing without VAD", t);
             vadModelPathCache = null;

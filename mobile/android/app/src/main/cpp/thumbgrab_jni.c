@@ -109,7 +109,7 @@ Java_com_thumbgrab_app_WhisperNative_fullTranscribe(
          language ? language : "(default)", use_vad, ret,
          ret == 0 ? whisper_full_n_segments(context) : -1);
 
-    if (ret == 0 && use_auto && !detected_lang) {
+    if (ret == 0 && use_auto && !detected_lang && whisper_full_n_segments(context) > 0) {
         int lang_id = whisper_full_lang_id(context);
         if (lang_id >= 0) {
             const char *str = whisper_lang_str(lang_id);
