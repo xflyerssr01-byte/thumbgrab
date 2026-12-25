@@ -56,7 +56,7 @@ Java_com_thumbgrab_app_WhisperNative_freeContext(
 JNIEXPORT jint JNICALL
 Java_com_thumbgrab_app_WhisperNative_fullTranscribe(
         JNIEnv *env, jclass thiz, jlong context_ptr, jint num_threads,
-        jfloatArray audio_data, jstring language_str) {
+        jfloatArray audio_data, jstring language_str, jstring vad_model_path_str) {
     UNUSED(thiz);
     struct whisper_context *context = (struct whisper_context *) context_ptr;
     if (!context) return -1;
@@ -65,7 +65,7 @@ Java_com_thumbgrab_app_WhisperNative_fullTranscribe(
     const jsize audio_data_length = (*env)->GetArrayLength(env, audio_data);
     if (!audio_data_arr && audio_data_length > 0) return -3;
 
-    // Keep the owned UTF-chars pointer separate from the effective language:
+    // Keep the owned UTF-chars pointers separate from the effective strings:
     // releasing a static string ("auto"/cached) instead of the owned buffer
     // is JNI misuse and crashes ART.
     const char *lang_owned = NULL;
@@ -77,6 +77,12 @@ Java_com_thumbgrab_app_WhisperNative_fullTranscribe(
     if (use_auto) {
         language = detected_lang ? detected_lang : "auto";
     }
+
+    const char *vad_owned = NULL;
+    if (vad_model_path_str) {
+        vad_owned = (*env)->GetStringUTFChars(env, vad_model_path_str, NULL);
+    }
+    int use_vad = (vad_owned && vad_owned[0] != '\0');
 
     struct whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     params.print_realtime = false;
@@ -91,12 +97,16 @@ Java_com_thumbgrab_app_WhisperNative_fullTranscribe(
     params.offset_ms = 0;
     params.no_context = true;
     params.single_segment = false;
+    // Silero VAD like faster-whisper's vad_filter=True: skip silence/music so
+    // windows with no speech return fast instead of hallucinating text.
+    params.vad = use_vad;
+    params.vad_model_path = use_vad ? vad_owned : NULL;
 
     whisper_reset_timings(context);
     int ret = whisper_full(context, params, audio_data_arr, audio_data_length);
-    LOGI("whisper_full: samples=%d threads=%d lang=%s ret=%d segments=%d",
+    LOGI("whisper_full: samples=%d threads=%d lang=%s vad=%d ret=%d segments=%d",
          (int) audio_data_length, (int) num_threads,
-         language ? language : "(default)", ret,
+         language ? language : "(default)", use_vad, ret,
          ret == 0 ? whisper_full_n_segments(context) : -1);
 
     if (ret == 0 && use_auto && !detected_lang) {
@@ -109,6 +119,9 @@ Java_com_thumbgrab_app_WhisperNative_fullTranscribe(
 
     if (lang_owned) {
         (*env)->ReleaseStringUTFChars(env, language_str, lang_owned);
+    }
+    if (vad_owned) {
+        (*env)->ReleaseStringUTFChars(env, vad_model_path_str, vad_owned);
     }
     (*env)->ReleaseFloatArrayElements(env, audio_data, audio_data_arr, JNI_ABORT);
     return ret;

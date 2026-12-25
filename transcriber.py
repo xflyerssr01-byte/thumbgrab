@@ -545,7 +545,7 @@ def _transcribe_faster_whisper_ffmpeg(path, model, lang, progress_cb):
                     15 + int(70 * i / len(chunks)),
                     f"Transcribing… {_fmt_display_ts(i * CHUNK_SECONDS)}",
                 )
-            seg_iter, info = model.transcribe(chunk, vad_filter=True, beam_size=1, language=lang)
+            seg_iter, info = model.transcribe(chunk, vad_filter=True, beam_size=1, condition_on_previous_text=False, language=lang)
             if not detected:
                 detected = getattr(info, "language", None) or ""
             chunk_duration = float(getattr(info, "duration", 0) or 0)
@@ -582,7 +582,7 @@ def _transcribe_faster_whisper_pyav(path, model, lang, progress_cb):
         if state["buf_len"] <= 0:
             return
         audio = np.concatenate(state["buf"]) if len(state["buf"]) > 1 else state["buf"][0]
-        seg_iter, info = model.transcribe(audio, vad_filter=True, beam_size=1, language=lang)
+        seg_iter, info = model.transcribe(audio, vad_filter=True, beam_size=1, condition_on_previous_text=False, language=lang)
         if not state["detected"]:
             state["detected"] = getattr(info, "language", None) or ""
         offset = state["offset_sec"]
@@ -639,7 +639,7 @@ def _transcribe_faster_whisper(path, model_name, language, progress_cb):
         return _transcribe_faster_whisper_pyav(path, model, lang, progress_cb)
     except ImportError:
         # Neither ffmpeg nor PyAV: let faster-whisper decode the path itself.
-        seg_iter, info = model.transcribe(path, vad_filter=True, beam_size=1, language=lang)
+        seg_iter, info = model.transcribe(path, vad_filter=True, beam_size=1, condition_on_previous_text=False, language=lang)
         segments = []
         duration = float(getattr(info, "duration", 0) or 0)
         for seg in seg_iter:
@@ -659,7 +659,7 @@ def _transcribe_openai_whisper(path, model_name, language, progress_cb):
         progress_cb(15, "Loading the Whisper model (first run downloads it, then it's instant)…")
     model = whisper.load_model(model_name or "small")
     lang = (language or "").strip().lower() or None
-    result = model.transcribe(path, language=lang, verbose=False)
+    result = model.transcribe(path, language=lang, verbose=False, condition_on_previous_text=False)
     duration = 0.0
     segments = []
     for seg in result.get("segments") or []:

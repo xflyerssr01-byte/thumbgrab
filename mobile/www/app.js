@@ -1384,7 +1384,10 @@ import * as TUtils from './transcribe-utils.js';
         try {
           const lp = plugin.addListener('transcribeProgress', (e) => {
             nativeLastProgressAt = Date.now();
-            if (transcribeBusy && e) setTranscribeProgress(e.pct, e.text);
+            if (transcribeBusy && e) {
+              setTranscribeProgress(e.pct, e.text);
+              if (e.segments && e.segments.length) renderLivePreview(e.segments);
+            }
           });
           if (lp && typeof lp.catch === 'function') lp.catch(() => { /* polling below is primary */ });
         } catch (err) { /* progress polling below is primary */ }
@@ -1411,7 +1414,10 @@ import * as TUtils from './transcribe-utils.js';
         const lp = await promiseWithTimeout(plugin.getLastProgress(), 10000, 'native progress poll');
         if (lp && lp.at) {
           nativeLastProgressAt = lp.at;
-          if (transcribeBusy) setTranscribeProgress(lp.pct, lp.text);
+          if (transcribeBusy) {
+            setTranscribeProgress(lp.pct, lp.text);
+            if (lp.segments && lp.segments.length) renderLivePreview(lp.segments);
+          }
         }
       } catch (e) { /* poll failed; inactivity check below still applies */ }
       if (!settled && Date.now() - nativeLastProgressAt > idleMs) {
@@ -1990,6 +1996,20 @@ import * as TUtils from './transcribe-utils.js';
       setTranscribeBusy(false);
       setTimeout(() => { if (transcribeProgressWrap) transcribeProgressWrap.hidden = true; }, 900);
     }
+  }
+
+  // Live in-app preview while native transcription is still running: the
+  // growing segment list + full text are shown immediately (and stay
+  // copyable/savable), instead of appearing only after a file is produced.
+  function renderLivePreview(segments) {
+    if (!transcribeBusy || !segments || !segments.length) return;
+    renderTranscribeResult({
+      segments: segments,
+      engine: 'Whisper base (whisper.cpp)',
+      source_label: 'Live preview',
+      title: 'transcript',
+      duration: 0,
+    });
   }
 
   function renderTranscribeResult(data) {

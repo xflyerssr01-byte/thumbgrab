@@ -79,6 +79,7 @@ public class AudioTranscribePlugin extends Plugin {
     private volatile int lastProgressPct = 0;
     private volatile String lastProgressText = "";
     private volatile long lastProgressAt = 0;
+    private volatile JSONArray lastProgressSegments = null;
     private long whisperCtx = 0;
 
     // ------------------------------------------------------------------ API
@@ -590,15 +591,17 @@ public class AudioTranscribePlugin extends Plugin {
 
     private JSObject decodeAndTranscribe(File media, String language, String sourceLabel, String title) throws Exception {
         String lang = language == null ? "" : language.trim().toLowerCase();
-        notifyProgress(10, "Loading the Whisper model (first time downloads ~43 MB)…");
+        notifyProgress(10, "Loading the Whisper model (first time downloads ~82 MB)…");
         ensureWhisperModel();
+        String vadPath = ensureVadModelPath();
         try {
             WhisperNative.clearDetectedLanguage();
         } catch (Throwable ignored) { }
+        lastProgressSegments = null;
         int threads = WhisperNative.preferredThreads();
         Log.i(TAG, "decodeAndTranscribe start file=" + media.getName()
                 + " bytes=" + media.length() + " lang='" + lang + "' threads=" + threads);
-        ChunkTranscriber chunker = new ChunkTranscriber(threads, lang);
+        ChunkTranscriber chunker = new ChunkTranscriber(threads, lang, vadPath);
         long durationUs = decodeStreaming(media, chunker);
         chunker.finish();
         Log.i(TAG, "decoded samples16k=" + chunker.totalSamples
@@ -612,7 +615,7 @@ public class AudioTranscribePlugin extends Plugin {
         }
         notifyProgress(95, "Almost done…");
         double duration = durationUs > 0 ? durationUs / 1000000.0 : chunker.totalSamples / 16000.0;
-        return buildResult(chunker.segments, lang, "Whisper tiny (whisper.cpp)", sourceLabel, title, duration);
+        return buildResult(chunker.segments, lang, "Whisper base (whisper.cpp)", sourceLabel, title, duration);
     }
 
     /**
@@ -1043,6 +1046,8 @@ public class AudioTranscribePlugin extends Plugin {
 
         private final int threads;
         private final String language;
+        private final String vadModelPath;
+        private boolean vadEnabled;
         private final float[] buf = new float[WINDOW];
         private int filled = 0;
         private double windowStartSec = 0;
@@ -1051,9 +1056,11 @@ public class AudioTranscribePlugin extends Plugin {
         int windowCount = 0;
         double totalDurationSec = 0; // set by decoders when known up front
 
-        ChunkTranscriber(int threads, String language) {
+        ChunkTranscriber(int threads, String language, String vadModelPath) {
             this.threads = threads;
             this.language = language == null ? "" : language;
+            this.vadModelPath = vadModelPath;
+            this.vadEnabled = vadModelPath != null && !vadModelPath.isEmpty();
         }
 
         @Override
@@ -1095,7 +1102,15 @@ public class AudioTranscribePlugin extends Plugin {
             }
             notifyProgress(pct, "Transcribing on-device… " + formatClock(windowStartSec));
             float[] window = (len == WINDOW) ? buf : Arrays.copyOf(buf, len);
-            int ret = WhisperNative.fullTranscribe(whisperCtx, threads, window, language);
+            int ret = WhisperNative.fullTranscribe(whisperCtx, threads, window, language,
+                    vadEnabled ? vadModelPath : "");
+            if (ret != 0 && vadEnabled) {
+                // VAD is an optimisation: retry this window without it and
+                // keep it off for the rest of the job.
+                Log.w(TAG, "whisper_full with VAD failed (code " + ret + "), retrying without VAD");
+                vadEnabled = false;
+                ret = WhisperNative.fullTranscribe(whisperCtx, threads, window, language, "");
+            }
             long ms = System.currentTimeMillis() - t0;
             if (ret != 0) {
                 throw new RuntimeException("Whisper transcription failed (code " + ret
@@ -1126,6 +1141,10 @@ public class AudioTranscribePlugin extends Plugin {
             Log.i(TAG, "window " + windowCount + " start=" + formatClock(windowStartSec)
                     + " samples=" + len + " segs=" + count + " kept=" + kept + " ms=" + ms
                     + (last ? " (final)" : ""));
+            // Live in-app preview: ship the segments transcribed so far with
+            // every window so the UI can show the growing transcript instead
+            // of only a downloaded file at the end.
+            notifyProgressWithSegments(pct, "Transcribing on-device… " + formatClock(windowStartSec), segments);
             if (!last) shiftWindow();
         }
 
@@ -1171,13 +1190,18 @@ public class AudioTranscribePlugin extends Plugin {
 
     // ------------------------------------------------------------ models
 
-    // Exact size of ggml-tiny-q8_0.bin on Hugging Face (verified via HEAD).
-    private static final long WHISPER_MODEL_BYTES = 43537433L;
+    // Exact sizes on Hugging Face (verified via HEAD):
+    // ggml-base-q8_0.bin (multilingual base, the standalone app's default
+    // model size) and the Silero VAD model used for vad_filter=True parity.
+    private static final long WHISPER_MODEL_BYTES = 81768585L;
     private static final String WHISPER_MODEL_URL =
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q8_0.bin";
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q8_0.bin";
+    private static final long VAD_MODEL_BYTES = 885098L;
+    private static final String VAD_MODEL_URL =
+            "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
 
-    private boolean isValidWhisperModel(File f) {
-        if (!f.exists() || f.length() != WHISPER_MODEL_BYTES) return false;
+    private boolean isValidModelFile(File f, long expectedBytes) {
+        if (!f.exists() || f.length() != expectedBytes) return false;
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             byte[] magic = new byte[4];
             raf.readFully(magic);
@@ -1187,10 +1211,30 @@ public class AudioTranscribePlugin extends Plugin {
         }
     }
 
+    private boolean isValidWhisperModel(File f) {
+        return isValidModelFile(f, WHISPER_MODEL_BYTES);
+    }
+
+    private void moveIntoPlace(File tmp, File dest) throws Exception {
+        if (dest.exists()) dest.delete();
+        if (!tmp.renameTo(dest)) {
+            // rename can fail across filesystems on some OEMs; copy instead.
+            try (InputStream in = new BufferedInputStream(new FileInputStream(tmp));
+                 OutputStream out = new BufferedOutputStream(new FileOutputStream(dest))) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n > 0) out.write(buf, 0, n);
+                }
+            }
+            try { tmp.delete(); } catch (Exception ignored) { }
+        }
+    }
+
     private void downloadWhisperModel(File dir, File model) throws Exception {
-        File tmp = new File(dir, "ggml-tiny-q8_0.bin.tmp");
+        File tmp = new File(dir, model.getName() + ".tmp");
         try {
-            notifyProgress(18, "Downloading the Whisper model (first time only, ~43 MB)…");
+            notifyProgress(18, "Downloading the Whisper model (first time only, ~82 MB)…");
             downloadToFile(WHISPER_MODEL_URL, tmp);
             if (!isValidWhisperModel(tmp)) {
                 throw new Exception("Downloaded Whisper model is incomplete or corrupt"
@@ -1200,19 +1244,41 @@ public class AudioTranscribePlugin extends Plugin {
             try { tmp.delete(); } catch (Exception ignored) { }
             throw e;
         }
-        if (model.exists()) model.delete();
-        if (!tmp.renameTo(model)) {
-            // rename can fail across filesystems on some OEMs; copy instead.
-            try (InputStream in = new BufferedInputStream(new FileInputStream(tmp));
-                 OutputStream out = new BufferedOutputStream(new FileOutputStream(model))) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) >= 0) {
-                    if (n > 0) out.write(buf, 0, n);
+        moveIntoPlace(tmp, model);
+    }
+
+    // Silero VAD model (faster-whisper vad_filter=True parity). Optional:
+    // any failure means transcription proceeds without VAD.
+    private String vadModelPathCache;
+    private boolean vadModelChecked = false;
+
+    private String ensureVadModelPath() {
+        if (vadModelChecked) return vadModelPathCache;
+        vadModelChecked = true;
+        try {
+            File dir = new File(getContext().getFilesDir(), "whisper-models");
+            if (!dir.exists()) dir.mkdirs();
+            File vad = new File(dir, "ggml-silero-v6.2.0.bin");
+            if (!isValidModelFile(vad, VAD_MODEL_BYTES)) {
+                File tmp = new File(dir, vad.getName() + ".tmp");
+                try {
+                    downloadToFile(VAD_MODEL_URL, tmp);
+                    if (!isValidModelFile(tmp, VAD_MODEL_BYTES)) {
+                        throw new Exception("VAD model download incomplete");
+                    }
+                    moveIntoPlace(tmp, vad);
+                } catch (Exception e) {
+                    try { tmp.delete(); } catch (Exception ignored) { }
+                    Log.w(TAG, "VAD model unavailable, transcribing without VAD", e);
+                    return null;
                 }
             }
-            try { tmp.delete(); } catch (Exception ignored) { }
+            vadModelPathCache = vad.getAbsolutePath();
+        } catch (Throwable t) {
+            Log.w(TAG, "VAD model setup failed, transcribing without VAD", t);
+            vadModelPathCache = null;
         }
+        return vadModelPathCache;
     }
 
     private long initWhisperContext(File model) throws Exception {
@@ -1228,7 +1294,9 @@ public class AudioTranscribePlugin extends Plugin {
     private void ensureWhisperModel() throws Exception {
         File dir = new File(getContext().getFilesDir(), "whisper-models");
         if (!dir.exists()) dir.mkdirs();
-        File model = new File(dir, "ggml-tiny-q8_0.bin");
+        File model = new File(dir, "ggml-base-q8_0.bin");
+        // Free the old tiny model from earlier builds (best effort).
+        try { new File(dir, "ggml-tiny-q8_0.bin").delete(); } catch (Exception ignored) { }
         if (!isValidWhisperModel(model)) {
             // Covers first run and any truncated download saved by older builds.
             if (model.exists()) model.delete();
@@ -1298,12 +1366,43 @@ public class AudioTranscribePlugin extends Plugin {
         } catch (Exception ignored) { }
     }
 
+    /**
+     * Progress update carrying the transcript segments transcribed so far,
+     * so the UI can render a live preview instead of only saving files.
+     */
+    private void notifyProgressWithSegments(int pct, String text, List<Seg> segs) {
+        JSONArray arr = new JSONArray();
+        for (Seg s : segs) {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("start", s.start);
+                o.put("end", s.end);
+                o.put("text", s.text);
+            } catch (Exception ignored) { }
+            arr.put(o);
+        }
+        lastProgressSegments = arr;
+        lastProgressPct = pct;
+        lastProgressText = text == null ? "" : text;
+        lastProgressAt = System.currentTimeMillis();
+        try {
+            JSObject data = new JSObject();
+            data.put("pct", pct);
+            data.put("text", text);
+            data.put("segments", arr);
+            notifyListeners("transcribeProgress", data);
+        } catch (Exception ignored) { }
+    }
+
     @PluginMethod
     public void getLastProgress(PluginCall call) {
         JSObject out = new JSObject();
         out.put("pct", lastProgressPct);
         out.put("text", lastProgressText);
         out.put("at", lastProgressAt);
+        if (lastProgressSegments != null) {
+            out.put("segments", lastProgressSegments);
+        }
         call.resolve(out);
     }
 
