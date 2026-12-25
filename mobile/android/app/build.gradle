@@ -7,8 +7,8 @@ android {
         applicationId "com.thumbgrab.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 12
-        versionName "3.3.5"
+        versionCode 13
+        versionName "3.3.6"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
@@ -22,6 +22,7 @@ android {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+            noCompress 'bin'
         }
     }
     ndkVersion "26.3.11579264"
@@ -58,6 +59,86 @@ dependencies {
 }
 
 apply from: 'capacitor.build.gradle'
+
+// Bundle the speech models into the APK so transcription works fully offline
+// immediately after install (no ~82 MB download on first use). The models are
+// fetched from Hugging Face at build time into a gitignored assets folder; if
+// they are already present and valid the task does nothing.
+def bundledModelDir = file("src/main/assets/whisper-models")
+def bundledModels = [
+    [name: "ggml-base-q8_0.bin",
+     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q8_0.bin",
+     size: 81768585L],
+    [name: "ggml-silero-v6.2.0.bin",
+     url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin",
+     size: 885098L]
+]
+
+def isValidBundledModel = { File f, long expected ->
+    if (!f.isFile() || f.length() != expected) return false
+    def raf = new RandomAccessFile(f, "r")
+    try {
+        byte[] magic = new byte[4]
+        raf.readFully(magic)
+        return magic[0] == (byte) 'l' && magic[1] == (byte) 'm' &&
+               magic[2] == (byte) 'g' && magic[3] == (byte) 'g'
+    } catch (Exception ignored) {
+        return false
+    } finally {
+        raf.close()
+    }
+}
+
+def fetchBundledModels = tasks.register("fetchBundledModels") {
+    description = "Fetches the Whisper base and Silero VAD models into assets for offline APK builds"
+    outputs.upToDateWhen {
+        bundledModels.every { m -> isValidBundledModel(new File(bundledModelDir, m.name), m.size) }
+    }
+    doLast {
+        bundledModelDir.mkdirs()
+        bundledModels.each { m ->
+            File dest = new File(bundledModelDir, m.name)
+            if (isValidBundledModel(dest, m.size)) return
+            File tmp = new File(bundledModelDir, m.name + ".tmp")
+            logger.lifecycle("Downloading ${m.name} for bundling...")
+            tmp.delete()
+            def conn = (HttpURLConnection) new URL(m.url).openConnection()
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (ThumbGrab build)")
+            conn.connectTimeout = 30000
+            conn.readTimeout = 600000
+            conn.connect()
+            try {
+                if (conn.responseCode < 200 || conn.responseCode >= 300) {
+                    throw new GradleException("Failed to download ${m.url}: HTTP ${conn.responseCode}")
+                }
+                conn.inputStream.withStream { input ->
+                    tmp.withOutputStream { output -> output << input }
+                }
+            } finally {
+                conn.disconnect()
+            }
+            if (!isValidBundledModel(tmp, m.size)) {
+                def badSize = tmp.length()
+                tmp.delete()
+                throw new GradleException("Downloaded ${m.name} is invalid (size=${badSize})")
+            }
+            if (!tmp.renameTo(dest)) {
+                tmp.delete()
+                throw new GradleException("Could not move ${m.name} into ${bundledModelDir}")
+            }
+        }
+    }
+}
+
+afterEvaluate {
+    tasks.named("preBuild").configure { dependsOn(fetchBundledModels) }
+}
+tasks.configureEach { task ->
+    if (task.name.startsWith("merge") && task.name.endsWith("Assets")) {
+        task.dependsOn(fetchBundledModels)
+    }
+}
 
 try {
     def servicesJSON = file('google-services.json')

@@ -591,7 +591,7 @@ public class AudioTranscribePlugin extends Plugin {
 
     private JSObject decodeAndTranscribe(File media, String language, String sourceLabel, String title) throws Exception {
         String lang = language == null ? "" : language.trim().toLowerCase();
-        notifyProgress(10, "Loading the Whisper model (first time downloads ~82 MB)…");
+        notifyProgress(10, "Loading the speech model…");
         ensureWhisperModel();
         String vadPath = ensureVadModelPath();
         try {
@@ -1255,6 +1255,62 @@ public class AudioTranscribePlugin extends Plugin {
         }
     }
 
+    // Releases bundle both models inside assets/whisper-models so first use
+    // needs no network at all. If an asset is absent (e.g. a slim build), we
+    // transparently fall back to downloading from Hugging Face.
+    private static final String BUNDLED_MODEL_DIR = "whisper-models/";
+
+    private boolean copyBundledModel(String assetName, String label, File dir, File dest,
+                                     long expectedBytes, int pctStart, int pctEnd) {
+        File tmp = new File(dir, dest.getName() + ".bundled.tmp");
+        try {
+            InputStream raw;
+            try {
+                raw = getContext().getAssets().open(BUNDLED_MODEL_DIR + assetName);
+            } catch (IOException missing) {
+                return false;
+            }
+            try (InputStream in = new BufferedInputStream(raw, 65536);
+                 OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp), 65536)) {
+                byte[] buf = new byte[65536];
+                long done = 0;
+                long lastNotify = 0;
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n == 0) continue;
+                    out.write(buf, 0, n);
+                    done += n;
+                    if (pctStart >= 0 && expectedBytes > 0 && done - lastNotify > expectedBytes / 20) {
+                        lastNotify = done;
+                        int pct = pctStart + (int) ((pctEnd - pctStart) * (done / (double) expectedBytes));
+                        pct = Math.min(pctEnd, Math.max(pctStart, pct));
+                        notifyProgress(pct, "Unpacking the built-in speech model… " + (done / (1024 * 1024)) + " MB");
+                    }
+                }
+            }
+            if (!isValidModelFile(tmp, expectedBytes)) {
+                logModelRejected(label + " bundled asset", tmp, expectedBytes);
+                try { tmp.delete(); } catch (Exception ignored) { }
+                return false;
+            }
+            moveIntoPlace(tmp, dest);
+            Log.i(TAG, "Installed bundled " + label + " (" + dest.length() + " bytes)");
+            return true;
+        } catch (Throwable t) {
+            try { tmp.delete(); } catch (Exception ignored) { }
+            Log.w(TAG, "Bundled " + label + " unavailable, will download", t);
+            return false;
+        }
+    }
+
+    private void installWhisperModel(File dir, File model) throws Exception {
+        if (copyBundledModel("ggml-base-q8_0.bin", "Whisper model", dir, model,
+                WHISPER_MODEL_BYTES, 18, 43)) {
+            return;
+        }
+        downloadWhisperModel(dir, model);
+    }
+
     private void downloadWhisperModel(File dir, File model) throws Exception {
         File tmp = new File(dir, model.getName() + ".tmp");
         try {
@@ -1283,18 +1339,22 @@ public class AudioTranscribePlugin extends Plugin {
             if (!dir.exists()) dir.mkdirs();
             File vad = new File(dir, "ggml-silero-v6.2.0.bin");
             if (!isValidModelFile(vad, VAD_MODEL_BYTES)) {
-                File tmp = new File(dir, vad.getName() + ".tmp");
-                try {
-                    downloadToFile(VAD_MODEL_URL, tmp);
-                    if (!isValidModelFile(tmp, VAD_MODEL_BYTES)) {
-                        logModelRejected("VAD model", tmp, VAD_MODEL_BYTES);
-                        throw new Exception("VAD model download incomplete");
+                boolean bundled = copyBundledModel("ggml-silero-v6.2.0.bin", "VAD model", dir, vad,
+                        VAD_MODEL_BYTES, -1, -1);
+                if (!bundled) {
+                    File tmp = new File(dir, vad.getName() + ".tmp");
+                    try {
+                        downloadToFile(VAD_MODEL_URL, tmp);
+                        if (!isValidModelFile(tmp, VAD_MODEL_BYTES)) {
+                            logModelRejected("VAD model", tmp, VAD_MODEL_BYTES);
+                            throw new Exception("VAD model download incomplete");
+                        }
+                        moveIntoPlace(tmp, vad);
+                    } catch (Exception e) {
+                        try { tmp.delete(); } catch (Exception ignored) { }
+                        Log.w(TAG, "VAD model unavailable, transcribing without VAD", e);
+                        return null; // not cached: retry next job
                     }
-                    moveIntoPlace(tmp, vad);
-                } catch (Exception e) {
-                    try { tmp.delete(); } catch (Exception ignored) { }
-                    Log.w(TAG, "VAD model unavailable, transcribing without VAD", e);
-                    return null; // not cached: retry next job
                 }
             }
             vadModelPathCache = vad.getAbsolutePath();
@@ -1325,19 +1385,19 @@ public class AudioTranscribePlugin extends Plugin {
         if (!isValidWhisperModel(model)) {
             // Covers first run and any truncated download saved by older builds.
             if (model.exists()) model.delete();
-            downloadWhisperModel(dir, model);
+            installWhisperModel(dir, model);
         }
         if (whisperCtx == 0) {
             long ctx = initWhisperContext(model);
             if (ctx == 0) {
-                // Size/magic looked right but whisper rejects it: fetch a
+                // Size/magic looked right but whisper rejects it: install a
                 // fresh copy once before giving up.
-                Log.w(TAG, "whisper init failed for seemingly-valid model; re-downloading");
-                downloadWhisperModel(dir, model);
+                Log.w(TAG, "whisper init failed for seemingly-valid model; restoring model");
+                installWhisperModel(dir, model);
                 ctx = initWhisperContext(model);
             }
             if (ctx == 0) {
-                throw new Exception("Whisper failed to load the model file (its download may be corrupt) — please clear the app storage and retry");
+                throw new Exception("Whisper failed to load the model file (it may be corrupt) — please clear the app storage and retry");
             }
             whisperCtx = ctx;
         }
